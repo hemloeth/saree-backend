@@ -23,7 +23,7 @@ const createMockReqRes = ({
     headers = {},
     query = {},
     user = null,
-    store = { id: "linen", name: "House of Qalakari" },
+    store = { id: "linen", name: "Linen" },
     params = {},
 } = {}) => {
     const req = {
@@ -191,7 +191,7 @@ test("3. Same-email customer on different stores authenticates strictly within s
     });
 
     try {
-        // Attempt login on House of Qalakari (linen)
+        // Attempt login on Linen (linen)
         const { req, res, getStatus, getJson } = createMockReqRes({
             store: { id: "linen" },
             body: { email: sharedEmail, password: "securePassword123" },
@@ -280,7 +280,7 @@ test("7. COD Order Placement: Explicitly sets storeId 'linen', isGuest flag, and
     // Unauthenticated guest request simulation
     const req = {
         user: null,
-        store: { id: "linen", name: "House of Qalakari" },
+        store: { id: "linen", name: "Linen" },
         body: {
             paymentMethod: "cod",
             orderItems: [

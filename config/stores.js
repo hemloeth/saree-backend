@@ -16,7 +16,7 @@ function origin(value) {
  * 
  * Supported Stores:
  * - "handloomer": Handloomer (original production store)
- * - "linen": House of Qalakari (linen sarees store)
+ * - "linen": Linen (linen sarees store)
  * 
  * Rules:
  * - Shared: Products, Inventory, Categories, Collections, Admin Dashboard, Razorpay, Shiprocket
@@ -45,8 +45,8 @@ export const STORES = {
   linen: {
     id: "linen",
     logoFile: "linen.png",
-    name: "House of Qalakari",
-    brandTitle: "HOUSE OF QALAKARI",
+    name: "Linen",
+    brandTitle: "Linen",
     legalName: "House of Qalakari Handloom Co.",
     domain: "linensaree.com",
     frontendUrl: process.env.LINEN_FRONTEND_URL || "https://linensaree.com",
@@ -57,7 +57,7 @@ export const STORES = {
     supportEmail: "support@linensaree.com",
     supportPhone: "+91 98765 43210",
     orderPrefix: "LS",
-    invoiceHeader: "HOUSE OF QALAKARI",
+    invoiceHeader: "Linen",
     invoiceAddress: "Pure Handloom Linen Center, Bhagalpur, Bihar, India",
   },
 };

@@ -12,7 +12,7 @@
  *    succeeds via checkout capability token.
  * 3. Migrates `users` collection unique index from single-field `email_1`
  *    to compound `{ email: 1, storeId: 1 }`. This allows a customer to register
- *    independently on both Handloomer and House of Qalakari (linen) using the same email address.
+ *    independently on both Handloomer and Linen (linen) using the same email address.
  * 4. Creates a non-unique compound index on `{ phone: 1, storeId: 1 }`.
  *    (Note: Phone numbers are intentionally non-unique because family members
  *    and guest checkouts frequently share mobile numbers).
