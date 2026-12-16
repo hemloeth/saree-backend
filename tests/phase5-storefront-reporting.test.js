@@ -8,7 +8,9 @@ import User from "../models/userModal.js";
 import Review from "../models/reviewModal.js";
 import Contact from "../models/contactModal.js";
 import productController from "../controllers/productController.js";
-import reviewController, { updateProductRatingStats } from "../controllers/reviewController.js";
+import reviewController from "../controllers/reviewController.js";
+import { ratingsFor } from "../services/storeRatings.js";
+const scope = { store: { id: "handloomer" } };
 import orderController from "../controllers/orderController.js";
 import adminController from "../controllers/adminController.js";
 import contactController from "../controllers/contactController.js";
@@ -27,6 +29,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
 
         const suffix = Date.now();
         testUser = await User.create({
+            storeId: "handloomer",
             name: "Phase 5 Shopper",
             email: `shopper_${suffix}@example.com`,
             phone: "9876543210",
@@ -54,6 +57,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
     function createMockRes() {
         const res = {
             statusCode: 200,
+            set() { return this; },
             data: null,
             status(code) {
                 this.statusCode = code;
@@ -124,7 +128,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
         });
 
         // Query: category=Linen AND color=Red,Blue (OR within color group)
-        const req = {
+        const req = { ...scope,
             query: {
                 category: "Linen",
                 color: "Red,Blue",
@@ -205,7 +209,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
         });
 
         // Query for BOTH isOnSale=true AND isFestive=true
-        const req = {
+        const req = { ...scope,
             query: {
                 isOnSale: "true",
                 isFestive: "true",
@@ -222,7 +226,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
         assert.ok(!returnedIds.includes(prodFestive._id.toString()), "Festive-only product MUST NOT be returned in intersection query");
     });
 
-    test("3. Review ratings aggregation: converts productId to ObjectId and recalculates accurately", async () => {
+    test("3. Review ratings aggregation: aggregates approved store reviews without updating shared products", async () => {
         const batchTag = makeId();
         const product = await Product.create({
             name: `Review Saree ${batchTag}`,
@@ -247,6 +251,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
         await Review.create([
             {
                 user: testUser._id,
+                storeId: "handloomer", status: "approved", isApproved: true,
                 product: product._id,
                 rating: 5,
                 title: "Magnificent drape",
@@ -254,6 +259,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
             },
             {
                 user: testAdmin._id,
+                storeId: "handloomer", status: "approved", isApproved: true,
                 product: product._id,
                 rating: 4,
                 title: "Great quality",
@@ -261,15 +267,14 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
             },
         ]);
 
-        // Trigger rating recalculation using string productId (simulating route param)
-        const stats = await updateProductRatingStats(product._id.toString());
+        const [stats] = await ratingsFor(scope, [{ _id: product._id }]);
         assert.ok(stats, "Stats must not be null");
         assert.equal(stats.numReviews, 2, "Must aggregate 2 stored reviews");
         assert.equal(stats.averageRating, 4.5, "Average rating must be (5+4)/2 = 4.5");
 
         const reloaded = await Product.findById(product._id);
-        assert.equal(reloaded.numReviews, 2);
-        assert.equal(reloaded.averageRating, 4.5);
+        assert.equal(reloaded.numReviews, 0);
+        assert.equal(reloaded.averageRating, 0);
     });
 
     test("4. Review deletion: deleting review updates product rating stats immediately", async () => {
@@ -293,20 +298,19 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
 
         const review = await Review.create({
             user: testUser._id,
+            storeId: "handloomer", status: "approved", isApproved: true,
             product: product._id,
             rating: 5,
             title: "Superb saree",
             comment: "Loved everything about it.",
         });
 
-        // Initial sync
-        await updateProductRatingStats(product._id);
-        let prod = await Product.findById(product._id);
+        let [prod] = await ratingsFor(scope, [{ _id: product._id }]);
         assert.equal(prod.numReviews, 1);
         assert.equal(prod.averageRating, 5);
 
         // Delete review via reviewController.deleteReview
-        const req = {
+        const req = { ...scope,
             params: { id: review._id.toString() },
             user: testUser,
         };
@@ -314,7 +318,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
         await reviewController.deleteReview(req, res);
 
         assert.equal(res.statusCode, 200);
-        prod = await Product.findById(product._id);
+        [prod] = await ratingsFor(scope, [{ _id: product._id }]);
         assert.equal(prod.numReviews, 0, "numReviews must reset to 0 after deleting all reviews");
         assert.equal(prod.averageRating, 0, "averageRating must reset to 0 after deleting all reviews");
     });
@@ -338,7 +342,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
             washCare: "Dry clean",
         });
 
-        const req = {
+        const req = { ...scope,
             params: { id: product._id.toString() },
             query: { page: "1", limit: "999" }, // Requesting excessive limit
         };
@@ -352,7 +356,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
 
     test("6. Bounded catalogue fetching: getAllProducts enforces default and maximum page sizes", async () => {
         // Test default limit when none provided
-        const reqDefault = { query: {} };
+        const reqDefault = { ...scope, query: {} };
         const resDefault = createMockRes();
         await productController.getAllProducts(reqDefault, resDefault);
 
@@ -361,7 +365,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
         assert.equal(resDefault.data.pagination.limit, 20, "Default page limit must be 20");
 
         // Test excessive limit capped at 100
-        const reqMax = { query: { limit: "500" } };
+        const reqMax = { ...scope, query: { limit: "500" } };
         const resMax = createMockRes();
         await productController.getAllProducts(reqMax, resMax);
 
@@ -375,6 +379,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
 
         // Guest order with specific recipient details
         await Order.create({
+            storeId: "handloomer",
             orderId: orderIdA,
             isGuest: true,
             status: "placed",
@@ -396,6 +401,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
 
         // Registered user order
         await Order.create({
+            storeId: "handloomer",
             orderId: orderIdB,
             user: testUser._id,
             isGuest: false,
@@ -450,7 +456,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
 
     test("9. Contact form submission: validates inputs and persists contact inquiry", async () => {
         const suffix = Date.now();
-        const req = {
+        const req = { ...scope,
             ip: `192.168.1.${Math.floor(Math.random() * 250)}`,
             headers: {},
             body: {
@@ -471,11 +477,12 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
         assert.ok(saved);
         assert.equal(saved.email, `rukmini_${suffix}@example.com`);
         assert.equal(saved.status, "new");
+        assert.equal(saved.storeId, scope.store.id);
     });
 
     test("10. Contact form rate limiting and validation: rejects invalid email and short messages", async () => {
         // Missing name
-        const reqNoName = {
+        const reqNoName = { ...scope,
             ip: "10.0.0.1",
             body: { email: "test@example.com", message: "Hello world!" },
         };
@@ -486,7 +493,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
         );
 
         // Invalid email
-        const reqBadEmail = {
+        const reqBadEmail = { ...scope,
             ip: "10.0.0.2",
             body: { name: "Tester", email: "not-an-email", message: "Valid inquiry message." },
         };
@@ -497,7 +504,7 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
         );
 
         // Message too short
-        const reqShort = {
+        const reqShort = { ...scope,
             ip: "10.0.0.3",
             body: { name: "Tester", email: "test@example.com", message: "Hi" },
         };
@@ -513,17 +520,19 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
 
         // Order 1: Captured Prepaid ₹2000
         await Order.create({
+            storeId: "handloomer",
             orderId: `ORD-FIN-1-${suffix}`,
             status: "delivered",
             items: [{ productId: new mongoose.Types.ObjectId(), name: "Saree", quantity: 1, price: 2000 }],
             pricing: { subtotal: 2000, total: 2000 },
             shippingAddress: { firstName: "A", lastName: "B", email: "a@b.com", phone: "9876543210", address: "X", city: "Y", pincode: "110001", state: "Delhi" },
-            payment: { method: "prepaid", status: "paid", amountPaid: 2000 },
+            payment: { method: "prepaid", status: "paid", amountPaid: 200000 },
             reservation: { state: "held" },
         });
 
         // Order 2: Delivered COD with collected cash ₹1500, remittance pending
         await Order.create({
+            storeId: "handloomer",
             orderId: `ORD-FIN-2-${suffix}`,
             status: "delivered",
             items: [{ productId: new mongoose.Types.ObjectId(), name: "Saree", quantity: 1, price: 1500 }],
@@ -541,12 +550,13 @@ describe("PHASE 5: Storefront, Communication, and Reporting Acceptance Suite", (
 
         // Order 3: Cancelled order with processed refund ₹1000
         await Order.create({
+            storeId: "handloomer",
             orderId: `ORD-FIN-3-${suffix}`,
             status: "cancelled",
             items: [{ productId: new mongoose.Types.ObjectId(), name: "Saree", quantity: 1, price: 1000 }],
             pricing: { subtotal: 1000, total: 1000 },
             shippingAddress: { firstName: "E", lastName: "F", email: "e@f.com", phone: "9876543210", address: "X", city: "Y", pincode: "110001", state: "Delhi" },
-            payment: { method: "prepaid", status: "refunded", amountPaid: 1000, refundedAmount: 1000 },
+            payment: { method: "prepaid", status: "refunded", amountPaid: 100000, refundedAmount: 100000 },
             refund: { status: "processed", amountPaise: 100000 },
             reservation: { state: "released" },
         });

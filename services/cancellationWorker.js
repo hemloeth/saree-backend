@@ -1,3 +1,5 @@
+import { checkCreation, requireMatch } from "./shipmentIdentity.js";
+import { VALID_STORE_IDS, isValidStoreId } from "../config/stores.js";
 /**
  * DURABLE CANCELLATION RECOVERY WORKER
  * ---------------------------------------------------------------------------
@@ -27,7 +29,44 @@ import {
 } from "./orderCancellation.js";
 
 const CANCELLATION_LEASE_MS = Number(process.env.CANCELLATION_LEASE_MS || 60000);
-const MAX_CANCELLATION_ATTEMPTS = Number(process.env.CANCELLATION_MAX_ATTEMPTS || 5);
+const configuredAttempts = Number(process.env.CANCELLATION_MAX_ATTEMPTS || 5);
+const MAX_CANCELLATION_ATTEMPTS = Number.isSafeInteger(configuredAttempts) && configuredAttempts > 0 ? configuredAttempts : 5;
+const eligible = now => ({
+    storeId: { $in: VALID_STORE_IDS },
+    "cancellation.status": "requested",
+    "cancellation.resolvedAt": null,
+    "cancellation.manualReview": { $ne: true },
+    status: { $nin: ["cancelled","returned","delivered","shipped","out_for_delivery","in_transit"] },
+    $and: [
+        { $or: [{ "cancellation.nextAttemptAt": null }, { "cancellation.nextAttemptAt": { $lte: now } }] },
+        { $or: [{ "cancellation.claimExpiresAt": null }, { "cancellation.claimExpiresAt": { $lt: now } }] },
+    ],
+});
+const allowed = {
+    $or: [
+        { "cancellation.attempts": { $exists: false } },
+        { "cancellation.attempts": { $lt: MAX_CANCELLATION_ATTEMPTS } },
+        { "cancellation.retryAuthorized": true },
+    ],
+};
+const paused = {
+    "cancellation.manualReview": true,
+    "cancellation.retryAuthorized": false,
+    "cancellation.claimToken": null,
+    "cancellation.claimExpiresAt": null,
+    "cancellation.nextAttemptAt": null,
+    "fulfillmentHold.active": true,
+    "fulfillmentHold.reason": "Cancellation needs manual review before another courier check.",
+};
+
+async function retryOrPause(orderId, token, attempts, detail, outcome) {
+    const stop = attempts >= MAX_CANCELLATION_ATTEMPTS;
+    await releaseCancellationClaim(orderId, token, {
+        ...(stop ? paused : { "cancellation.nextAttemptAt": backoffDate(attempts) }),
+        "cancellation.lastError": String(detail).slice(0, 300),
+    });
+    return { outcome: stop ? "manual_review" : outcome, attempts };
+}
 
 function makeClaimToken(workerId = WORKER_ID) {
     return `cancel-${workerId}#${crypto.randomBytes(6).toString("hex")}`;
@@ -40,25 +79,11 @@ export async function claimCancellation(orderId, claimToken = makeClaimToken(), 
     const now = new Date();
     return Order.findOneAndUpdate(
         {
-            _id: orderId,
-            "cancellation.status": "requested",
-            status: { $ne: "cancelled" },
-            $or: [
-                { "cancellation.nextAttemptAt": null },
-                { "cancellation.nextAttemptAt": { $lte: now } },
-            ],
-            $and: [
-                {
-                    $or: [
-                        { "cancellation.claimExpiresAt": null },
-                        { "cancellation.claimExpiresAt": { $exists: false } },
-                        { "cancellation.claimExpiresAt": { $lt: now } },
-                    ],
-                },
-            ],
+            _id: orderId, ...eligible(now), ...allowed,
         },
         {
             $set: {
+                "cancellation.retryAuthorized": false,
                 "cancellation.claimToken": claimToken,
                 "cancellation.claimExpiresAt": new Date(now.getTime() + leaseMs),
             },
@@ -92,17 +117,19 @@ export async function reconcileSingleCancellation(orderDoc, claimToken = makeCla
     const attempts = orderDoc.cancellation?.attempts || 1;
 
     try {
+        requireMatch(isValidStoreId(orderDoc.storeId));
         let courierOutcome = orderDoc.cancellation?.courierOutcome || null;
         let srOrderId = orderDoc.shiprocket?.orderId || null;
 
         // 1. If no Shiprocket order ID, check if a late shipment was created
-        if (!srOrderId) {
+        if (!srOrderId && !["confirmed","not_needed"].includes(courierOutcome)) {
             const searchRes = await shiprocket.findShipmentByOurOrderId(orderDoc.orderId);
 
             if (searchRes.outcome === "FOUND") {
                 srOrderId = searchRes.shipment.srOrderId;
-                await Order.updateOne(
-                    { _id: orderId },
+                checkCreation(orderDoc, srOrderId, searchRes.shipment.shipmentId);
+                const saved = await Order.updateOne(
+                    { _id: orderId, storeId: orderDoc.storeId, "shiprocket.orderId": null, "cancellation.claimToken": claimToken },
                     {
                         $set: {
                             "shiprocket.orderId": searchRes.shipment.srOrderId,
@@ -112,16 +139,11 @@ export async function reconcileSingleCancellation(orderDoc, claimToken = makeCla
                         },
                     }
                 );
+                requireMatch(saved.matchedCount === 1);
             } else if (searchRes.outcome === "CONFIRMED_ABSENT") {
                 courierOutcome = "not_needed";
             } else {
-                // UNKNOWN / search failed: retry later
-                const nextDate = backoffDate(attempts);
-                await releaseCancellationClaim(orderId, claimToken, {
-                    "cancellation.nextAttemptAt": nextDate,
-                    "cancellation.lastError": `Shipment search uncertain (${searchRes.reason || searchRes.error || "unknown"})`,
-                });
-                return { outcome: "uncertain", reason: "shipment_search_uncertain" };
+                return retryOrPause(orderId, claimToken, attempts, "Shipment search uncertain", "uncertain");
             }
         }
 
@@ -149,8 +171,7 @@ export async function reconcileSingleCancellation(orderDoc, claimToken = makeCla
             }
 
             // Finalize order cancellation
-            await completeCancellation(orderId);
-            await enqueueShippingEmail(orderId, "cancelled");
+            if (!await completeCancellation(orderId)) throw new Error("Inventory reconciliation pending");
 
             await releaseCancellationClaim(orderId, claimToken, {
                 "cancellation.resolvedAt": new Date(),
@@ -174,33 +195,10 @@ export async function reconcileSingleCancellation(orderDoc, claimToken = makeCla
             return { outcome: "courier_rejected", courierOutcome };
         }
 
-        // 5. Courier outcome still uncertain: retry or escalate to manual review
-        if (attempts >= MAX_CANCELLATION_ATTEMPTS) {
-            await releaseCancellationClaim(orderId, claimToken, {
-                "cancellation.nextAttemptAt": null,
-                "cancellation.lastError": `Exhausted ${attempts} attempts reconciling cancellation with courier. Manual review required.`,
-                "fulfillmentHold.active": true,
-                "fulfillmentHold.reason": "Manual review required: courier cancellation unresolved after maximum retries.",
-            });
-
-            return { outcome: "manual_review", attempts };
-        }
-
-        const nextDate = backoffDate(attempts);
-        await releaseCancellationClaim(orderId, claimToken, {
-            "cancellation.nextAttemptAt": nextDate,
-            "cancellation.lastError": "Courier cancel outcome uncertain; scheduled retry.",
-        });
-
-        return { outcome: "uncertain", nextAttemptAt: nextDate };
+        return retryOrPause(orderId, claimToken, attempts, "Courier cancellation unconfirmed", "uncertain");
     } catch (err) {
         console.error(`[CancellationWorker] Error reconciling ${orderDoc.orderId}:`, err.message);
-        const nextDate = backoffDate(attempts);
-        await releaseCancellationClaim(orderId, claimToken, {
-            "cancellation.nextAttemptAt": nextDate,
-            "cancellation.lastError": String(err.message || err).slice(0, 300),
-        });
-        return { outcome: "error", error: err.message };
+        return retryOrPause(orderId, claimToken, attempts, err.message || err, "error");
     }
 }
 
@@ -209,23 +207,13 @@ export async function reconcileSingleCancellation(orderDoc, claimToken = makeCla
  */
 export async function runCancellationSweep(batchLimit = 10) {
     const now = new Date();
-    const candidates = await Order.find({
-        "cancellation.status": "requested",
-        status: { $ne: "cancelled" },
-        $or: [
-            { "cancellation.nextAttemptAt": null },
-            { "cancellation.nextAttemptAt": { $lte: now } },
-        ],
-        $and: [
-            {
-                $or: [
-                    { "cancellation.claimExpiresAt": null },
-                    { "cancellation.claimExpiresAt": { $exists: false } },
-                    { "cancellation.claimExpiresAt": { $lt: now } },
-                ],
-            },
-        ],
-    })
+    // Recover a crash during the last attempt without contacting the carrier again.
+    await Order.updateMany({
+        ...eligible(now),
+        "cancellation.attempts": { $gte: MAX_CANCELLATION_ATTEMPTS },
+        "cancellation.retryAuthorized": { $ne: true },
+    }, { $set: paused });
+    const candidates = await Order.find({ ...eligible(now), ...allowed })
         .sort({ "cancellation.nextAttemptAt": 1, createdAt: 1 })
         .limit(batchLimit);
 

@@ -1,113 +1,47 @@
-import { STORES, DEFAULT_STORE_ID, VALID_STORE_IDS, isValidStoreId, getStore, toCanonicalStoreId } from "../config/stores.js";
+import { getStore, storeForOrigin, toCanonicalStoreId } from "../config/stores.js";
 
-/**
- * Resolves store context from request headers, origin, or referer.
- * 
- * Order of resolution:
- * 1. Explicit `X-Store-Id` header (must be one of: "handloomer", "linen"; invalid IDs return null)
- * 2. `Origin` or `Referer` matching configured store allowedOrigins or exact/subdomain match
- * 3. Fallback to `DEFAULT_STORE_ID` ("handloomer") for backward compatibility with verified legacy requests
- */
-export function resolveStore(req) {
-  // 1. Explicit header: Reject invalid store IDs explicitly
-  const headerStoreId = req.headers["x-store-id"];
-  if (typeof headerStoreId === "string" && headerStoreId.trim()) {
-    const cleanId = headerStoreId.trim().toLowerCase();
-    if (isValidStoreId(cleanId)) {
-      return getStore(cleanId);
-    }
-    // Invalid store ID supplied explicitly -> do not silently fallback
-    return null;
+// A store selector is routing context. Customer access still requires an authenticated owner.
+function inspect(req) {
+  const headers = req.headers || {};
+  const raw = headers["x-store-id"];
+  const id = toCanonicalStoreId(raw);
+  if (raw !== undefined && !id) return { code: "INVALID_STORE_ID" };
+  let store = id ? getStore(id) : null;
+  for (const field of ["origin", "referer"]) {
+    if (headers[field] === undefined) continue;
+    const match = storeForOrigin(headers[field], field === "referer");
+    if (!match) return { code: "UNKNOWN_STORE_ORIGIN" };
+    if (store && store !== match) return { code: "STORE_CONTEXT_MISMATCH" };
+    store = match;
   }
-
-  // 2. Origin or Referer inspection
-  const origin = req.headers.origin || req.headers.referer;
-  if (typeof origin === "string") {
-    try {
-      const url = new URL(origin);
-      const originHost = url.hostname.toLowerCase();
-      const originFull = url.origin.toLowerCase();
-
-      for (const store of Object.values(STORES)) {
-        if (!store) continue;
-
-        // Exact origin match
-        const hasOriginMatch = store.allowedOrigins.some((ao) => {
-          try {
-            return new URL(ao).origin.toLowerCase() === originFull;
-          } catch {
-            return ao.toLowerCase() === originFull;
-          }
-        });
-
-        // Strict domain and subdomain match (prevents attackerhandloomer.com attacks)
-        const hasDomainMatch = originHost === store.domain || originHost.endsWith("." + store.domain);
-
-        if (hasOriginMatch || hasDomainMatch) {
-          return store;
-        }
-      }
-    } catch {
-      // Invalid URL in referer/origin, proceed to fallback
-    }
-  }
-
-  // 3. Fallback to default store for legacy clients without explicit store header
-  return getStore(DEFAULT_STORE_ID);
+  return { store };
 }
 
-/**
- * Store Resolution Middleware
- * Attaches `req.store` to every incoming request.
- * Rejects requests with an invalid explicit X-Store-Id header.
- */
+export const resolveStore = req => inspect(req).store || null;
+
 export function storeMiddleware(req, res, next) {
-  const resolved = resolveStore(req);
-  if (!resolved) {
-    return res.status(400).json({
-      success: false,
-      code: "INVALID_STORE_ID",
-      message: `Invalid X-Store-Id header. Supported stores are: ${VALID_STORE_IDS.join(", ")}`,
-    });
+  // Mounted at /api. Carrier and gateway callbacks resolve ownership from the saved order.
+  const path = req.path || "";
+  if (req.method === "POST" && ["/order/webhook", "/order/carrier-events"].includes(path)) return next();
+  const global = /^\/(admin(?:-auth)?|order\/admin)(?:\/|$)/.test(path);
+  const {store, code} = inspect(req);
+  if (code || (!global && !store)) {
+    return res.status(400).json({success:false, code:code || "STORE_REQUIRED", message:"Missing, invalid or conflicting storefront."});
   }
-
-  req.store = resolved;
-  if (typeof res.setHeader === "function") {
-    res.setHeader("X-Store-Id", req.store.id);
-  }
-  next();
+  // Admin filters are handled by admin controllers, independently of the dashboard origin.
+  if (global) return next();
+  req.store = store;
+  res.vary?.("X-Store-Id").vary("Origin").vary("Referer");
+  res.setHeader?.("X-Store-Id", store.id);
+  return next();
 }
 
-/**
- * Enforces that an authenticated user's account belongs to the current store context.
- * Global admins (role === "admin") are permitted across all stores.
- */
 export function enforceStoreContext(req, res, next) {
-  if (!req.user) {
-    return next();
+  if (!req.user || req.user.role === "admin") return next();
+  const store = toCanonicalStoreId(req.user.storeId);
+  if (!store || store !== req.store?.id) {
+    return res.status(401).json({success:false, code:"CROSS_STORE_SESSION_FORBIDDEN", message:"Please sign in to this store."});
   }
-
-  // Global admins have access to all stores
-  if (req.user.role === "admin") {
-    return next();
-  }
-
-  const userStore = toCanonicalStoreId(req.user.storeId, DEFAULT_STORE_ID);
-  const currentStore = toCanonicalStoreId(req.store ? req.store.id : DEFAULT_STORE_ID, DEFAULT_STORE_ID);
-
-  if (userStore !== currentStore) {
-    return res.status(401).json({
-      success: false,
-      code: "CROSS_STORE_SESSION_FORBIDDEN",
-      message: `Access denied. This session belongs to ${STORES[userStore]?.name || userStore} and cannot be used on ${STORES[currentStore]?.name || currentStore}. Please sign in to your ${STORES[currentStore]?.name || currentStore} account.`,
-    });
-  }
-
-  next();
+  return next();
 }
-
-export default {
-  resolveStore,
-  storeMiddleware,
-  enforceStoreContext,
-};
+export default {resolveStore, storeMiddleware, enforceStoreContext};

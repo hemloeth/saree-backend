@@ -1,3 +1,4 @@
+import { getStore } from "../config/stores.js";
 /**
  * ORDER CANCELLATION SERVICE
  * Centralized business logic, eligibility rules, lifecycle transitions,
@@ -18,7 +19,7 @@ import {
     recordRefundInitiation,
     finalizeRefundState,
     adoptGatewayRefund,
-    enqueueShippingEmail,
+    triggerImmediateEmailSweep,
     backoffDate,
     WORKER_ID,
 } from "./orderLifecycle.js";
@@ -144,6 +145,11 @@ export function evaluateCancellationEligibility(order, { isCustomer = true } = {
         };
     }
 
+    if (order.fulfillment?.stage === "manual_review" ||
+        (!order.shiprocket?.orderId && (order.shiprocket?.shipmentId || order.shiprocket?.awbCode))) {
+        return { canCancel: false, reasonCode: "shipment_review", cannotCancelReason: "Shipment details require review before cancellation." };
+    }
+
     // 4. Guest checkout constraints for customer route
     if (isCustomer && order.isGuest) {
         return {
@@ -213,6 +219,7 @@ export function buildCustomerRefundSummary(order) {
     if (!status) {
         return null;
     }
+    if (status === "processed" && order.refund?.finalized === false && order.payment?.status !== "refunded") status = "pending";
 
     let amountPaise = 0;
     if (order.refund?.amountPaise !== undefined && order.refund?.amountPaise !== null && order.refund?.amountPaise > 0) {
@@ -247,112 +254,100 @@ export function buildCustomerRefundSummary(order) {
     };
 }
 
-/**
- * Reconcile a stored refund with Razorpay.
- */
+function verifyRefund(order, entity, expectedId, amount) {
+    getStore(order.storeId);
+    if (!entity || typeof entity.id !== "string" || !entity.id || (expectedId && expectedId !== entity.id) ||
+        entity.payment_id !== order.payment.razorpayPaymentId || entity.currency !== "INR" ||
+        !Number.isSafeInteger(entity.amount) || entity.amount <= 0 || entity.amount !== amount ||
+        entity.amount > order.payment.amountPaid - (order.payment.refundedAmount || 0) ||
+        (entity.notes?.storeId && entity.notes.storeId !== order.storeId) ||
+        (entity.notes?.orderId && entity.notes.orderId !== order.orderId) ||
+        !["pending","processed","failed"].includes(refundOutcome(entity))) {
+        throw new AppError("Refund details do not match the order. Review required.", 409);
+    }
+    return { storeId: order.storeId, paymentId: entity.payment_id, refundId: entity.id,
+        amountPaise: entity.amount, providerStatus: refundOutcome(entity) };
+}
+
+async function reloadRefund(order) {
+    const current = await Order.findOne({ _id: order._id, storeId: order.storeId,
+        "payment.razorpayPaymentId": order.payment.razorpayPaymentId });
+    if (!current) throw new AppError("Order changed during refund.", 409);
+    order.refund = current.refund;
+    order.payment = current.payment;
+    return current.refund;
+}
+
 export async function reconcileRefund(order) {
-    if (!razorpayInstance || !order.refund?.razorpayRefundId) return;
-    if (order.refund.finalized) return;
-    try {
-        const fresh = await razorpayInstance.refunds.fetch(order.refund.razorpayRefundId);
-        const gw = refundOutcome(fresh);
-        if (gw === "processed" || gw === "failed") {
-            await finalizeRefundState(order._id, {
-                providerStatus: gw,
-                leaseOwner: order.refund.leaseOwner || undefined,
-            });
-            const reloaded = await Order.findById(order._id);
-            if (reloaded) {
-                order.refund = reloaded.refund;
-                order.payment = reloaded.payment;
-            }
-        }
-    } catch (err) {
-        console.error(`[Refund] Reconcile fetch failed for ${order.orderId}:`, err.message);
-    }
+    if (!razorpayInstance || !order.refund?.razorpayRefundId || order.refund.finalized) return;
+    const id = order.refund.razorpayRefundId;
+    const entity = await razorpayInstance.refunds.fetch(id);
+    const proof = verifyRefund(order, entity, id, order.refund.amountPaise);
+    await finalizeRefundState(order._id, proof);
+    return reloadRefund(order);
 }
 
-/**
- * Recover a refund the gateway created but wasn't saved locally.
- */
+// Recover a timed-out request by reading the payment. Never pick the newest of
+// several unrelated refunds, or treat a provider failure as permission to retry.
 export async function adoptOrphanRefund(order) {
-    if (!razorpayInstance || !order.payment?.razorpayPaymentId) return null;
-    const res = await findPaymentRefunds(razorpayInstance, order.payment.razorpayPaymentId);
-    if (res.outcome !== REFUND_LIST_OUTCOME.FOUND) return null;
-    const known = order.refund?.razorpayRefundId;
-    const orphan = res.refunds
-        .filter((r) => r.id !== known && ["processed", "pending", "written_out"].includes(r.status))
-        .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))[0];
-    if (!orphan) return null;
-    await adoptGatewayRefund(order._id, {
-        refundId: orphan.id,
-        amountPaise: orphan.amount,
-        gatewayStatus: refundOutcome(orphan),
-        createdAt: orphan.created_at,
-    });
-    const fresh = await Order.findById(order._id);
-    if (fresh) {
-        order.refund = fresh.refund;
-        order.payment = fresh.payment;
-    }
-    return fresh?.refund || null;
+    const list = await findPaymentRefunds(razorpayInstance, order.payment.razorpayPaymentId);
+    if (list.outcome === REFUND_LIST_OUTCOME.UNKNOWN)
+        throw new AppError("Cannot verify prior refunds. Retry verification later.", 503);
+    const live = (list.refunds || []).filter(r => r.status !== "failed");
+    if (!live.length) return null;
+    if (live.length !== 1 || order.refund?.razorpayRefundId)
+        throw new AppError("Multiple refund references require review.", 409);
+    const entity = live[0];
+    const proof = verifyRefund(order, entity, null, order.refund?.requestedAmountPaise || calculateCancellationRefund(order).refundablePaise);
+    const saved = await adoptGatewayRefund(order._id, { ...proof, currency: entity.currency,
+        gatewayStatus: proof.providerStatus, createdAt: entity.created_at });
+    if (!saved) throw new AppError("Refund already being reconciled.", 409);
+    return reloadRefund(order);
 }
 
-/**
- * Initiate an online refund for a paid order.
- */
-export async function refundPaidOrder(order, reason = "Order cancelled") {
-    if (order.payment.status !== "paid" || !order.payment.razorpayPaymentId) {
-        throw new AppError("Only a successfully paid order can be refunded.", 400);
-    }
-    if (!razorpayInstance) {
-        throw new AppError("Payment gateway is not configured.", 500);
-    }
+export async function refundPaidOrder(order) {
+    getStore(order.storeId);
+    if (!razorpayInstance) throw new AppError("Payment gateway unavailable.", 503);
+    if (order.refund?.finalized) return order.refund;
+    const p = order.payment;
+    if (p?.method === "cod" || p?.status !== "paid" || !p.razorpayPaymentId || !p.razorpayOrderId ||
+        !Number.isSafeInteger(p.amountPaid) || p.amountPaid <= 0)
+        throw new AppError("Only a captured online payment can be refunded.", 400);
+    if (order.cancellation?.status === "requested" &&
+        !["confirmed","not_needed"].includes(order.cancellation.courierOutcome))
+        throw new AppError("Awaiting courier cancellation confirmation.", 409);
+    if (order.refund?.razorpayRefundId && order.refund.status !== "failed")
+        return reconcileRefund(order);
+    const existing = await adoptOrphanRefund(order);
+    if (existing) return existing;
+    if (order.refund?.status && order.refund.status !== "failed")
+        throw new AppError("Refund awaiting verification. No duplicate request sent.", 409);
 
-    if (order.refund?.razorpayRefundId && ["requested", "pending", "processed"].includes(order.refund.status)) {
-        await reconcileRefund(order);
-        const s = order.refund?.status;
-        if (s === "processed") throw new AppError("This order has already been refunded.", 400);
-        if (s === "pending" || s === "requested") throw new AppError("A refund is already in progress for this order.", 400);
-    }
+    const captured = await razorpayInstance.payments.fetch(p.razorpayPaymentId);
+    if (captured?.id !== p.razorpayPaymentId || captured.order_id !== p.razorpayOrderId ||
+        (captured.notes?.storeId && captured.notes.storeId !== order.storeId) ||
+        (captured.notes?.orderId && captured.notes.orderId !== order.orderId) ||
+        captured.currency !== "INR" || captured.amount !== p.amountPaid || captured.status !== "captured" ||
+        (captured.amount_refunded ?? 0) !== (p.refundedAmount || 0))
+        throw new AppError("Payment does not match this order. Review required.", 409);
+    const expected = {storeId:order.storeId, paymentId:p.razorpayPaymentId, gatewayOrder:p.razorpayOrderId,
+        amount:calculateCancellationRefund(order).refundablePaise};
+    const claim = await claimRefundIntent(order._id, { expected });
+    if (!claim) throw new AppError("Refund already claimed or payment changed.", 409);
 
-    const { refundablePaise } = calculateCancellationRefund(order);
-    if (refundablePaise <= 0) {
-        throw new AppError("No refundable captured amount remains (or a refund is already in flight).", 400);
-    }
-
-    const claim = await claimRefundIntent(order._id, {});
-    if (!claim) {
-        throw new AppError("No refundable captured amount remains (or another worker holds the refund claim).", 400);
-    }
-    const leaseOwner = claim.order.refund.leaseOwner;
-
-    let refund;
+    let entity;
     try {
-        refund = await razorpayInstance.payments.refund(order.payment.razorpayPaymentId, { amount: refundablePaise });
-    } catch (err) {
-        console.error(`[Refund] Initiation uncertain for ${order.orderId}:`, err.message);
-        throw new AppError("Refund initiation is being confirmed. Do not repeat this action — it will reconcile automatically.", 502);
+        entity = await razorpayInstance.payments.refund(expected.paymentId, { amount: claim.refundablePaise,
+            notes: { storeId: order.storeId, orderId: order.orderId } });
+    } catch {
+        throw new AppError("Refund awaiting gateway verification.", 502);
     }
-
-    const gw = refundOutcome(refund);
-    await recordRefundInitiation(order._id, {
-        refundId: refund.id,
-        gatewayStatus: gw,
-        amountPaise: refund.amount || refundablePaise,
-        leaseOwner,
-    });
-
-    if (gw === "processed") {
-        await finalizeRefundState(order._id, { providerStatus: "processed", leaseOwner });
-    }
-
-    const fresh = await Order.findById(order._id);
-    if (fresh) {
-        order.refund = fresh.refund;
-        order.payment = fresh.payment;
-    }
-    return refund;
+    const proof = verifyRefund(order, entity, null, claim.refundablePaise);
+    const recorded = await recordRefundInitiation(order._id, { ...proof, gatewayStatus:proof.providerStatus,
+        leaseOwner: claim.order.refund.leaseOwner });
+    if (!recorded) return reloadRefund(order);
+    if (proof.providerStatus !== "pending") await finalizeRefundState(order._id, proof);
+    return reloadRefund(order);
 }
 
 /**
@@ -365,13 +360,17 @@ export async function refundPaidOrder(order, reason = "Order cancelled") {
  * 5. Conditional online refund
  * 6. Completion or durable hold
  */
-export async function processOrderCancellation(orderId, { reason = "Order cancelled", cancelledBy = "customer", actorId = null } = {}) {
-    const order = await Order.findById(orderId);
+export async function processOrderCancellation(orderId, { reason = "Order cancelled", cancelledBy = "customer", actorId = null, storeId } = {}) {
+    let order = await Order.findById(orderId);
     if (!order) {
         throw new AppError("Order not found", 404);
     }
 
+    getStore(order.storeId);
     const isCustomer = cancelledBy === "customer";
+    if ((storeId && storeId !== order.storeId) || (isCustomer &&
+        (!actorId || String(order.user) !== String(actorId) || storeId !== order.storeId)))
+        throw new AppError("Order not found", 404);
     const eligibility = evaluateCancellationEligibility(order, { isCustomer });
 
     if (!eligibility.canCancel) {
@@ -400,17 +399,12 @@ export async function processOrderCancellation(orderId, { reason = "Order cancel
 
     // 1. Record cancellation intent atomically
     const formattedReason = reason || `Order cancelled by ${cancelledBy}`;
-    await requestCancellation(order._id, { reason: formattedReason });
-    await Order.updateOne(
-        { _id: order._id },
-        {
-            $set: {
-                "cancellation.requestedBy": cancelledBy,
-                "cancellation.nextAttemptAt": new Date(),
-                "cancellation.attempts": 1,
-            },
-        }
-    );
+    const claimed = await requestCancellation(order._id, {
+        reason: formattedReason, actor: cancelledBy,
+        scope: { storeId: order.storeId, ...(isCustomer ? { user: actorId, isGuest: false } : {}) },
+    });
+    if (!claimed) throw new AppError("Order changed. Refresh before cancelling.", 409);
+    order = claimed;
 
     // 2. Assess courier status
     let courierOutcome = "not_needed";
@@ -519,9 +513,9 @@ export async function processOrderCancellation(orderId, { reason = "Order cancel
     // 5. Finalize cancellation ONLY when confirmed or not_needed
     let finalized = false;
     if (courierOutcome === "confirmed" || courierOutcome === "not_needed") {
-        await completeCancellation(order._id);
-        await enqueueShippingEmail(order._id, "cancelled");
-        finalized = true;
+        finalized = !!(await completeCancellation(order._id));
+        if (!finalized) throw new AppError("Cancellation pending inventory reconciliation.", 409);
+        triggerImmediateEmailSweep();
     } else {
         // Uncertain or failed courier outcome: retain fulfillment hold
         await Order.updateOne(

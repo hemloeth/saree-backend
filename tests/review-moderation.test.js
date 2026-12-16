@@ -6,6 +6,8 @@ import Review from "../models/reviewModal.js";
 import Product from "../models/productModal.js";
 import User from "../models/userModal.js";
 import reviewController from "../controllers/reviewController.js";
+import { ratingsFor } from "../services/storeRatings.js";
+const scope = { store: { id: "handloomer" } };
 
 const MONGO_URI = process.env.TEST_MONGO_URI || (
     process.env.MONGO_URI ? process.env.MONGO_URI.replace(/\/([^\/?]+)(\?|$)/, '/$1_test$2') : null
@@ -14,6 +16,7 @@ const MONGO_URI = process.env.TEST_MONGO_URI || (
 const createMockRes = () => {
     const res = {
         statusCode: 200,
+        set() { return this; },
         headers: {},
         data: null,
         status(code) {
@@ -78,7 +81,7 @@ describe("Review Moderation & Guest Submission Flow", () => {
     });
 
     test("1. Unauthenticated guest can submit a review with name, comment, and rating without login", async () => {
-        const req = {
+        const req = { ...scope,
             params: { id: sampleProduct._id.toString() },
             body: {
                 rating: 5,
@@ -106,7 +109,7 @@ describe("Review Moderation & Guest Submission Flow", () => {
     });
 
     test("2. Pending review is NOT visible in public getProductReviews and does not increment product rating", async () => {
-        const req = {
+        const req = { ...scope,
             params: { id: sampleProduct._id.toString() },
             query: { page: "1", limit: "10" },
         };
@@ -124,7 +127,7 @@ describe("Review Moderation & Guest Submission Flow", () => {
     });
 
     test("3. Admin can list all reviews including pending from getAllReviewsAdmin", async () => {
-        const req = {
+        const req = { ...scope,
             query: { status: "pending", page: "1", limit: "20" },
             user: adminUser,
         };
@@ -142,9 +145,9 @@ describe("Review Moderation & Guest Submission Flow", () => {
     });
 
     test("4. Admin approves review -> review becomes approved and product stats update", async () => {
-        const req = {
+        const req = { ...scope,
             params: { id: submittedReviewId },
-            body: { status: "approved" },
+            body: { storeId: "handloomer", status: "approved" },
             user: adminUser,
         };
         const res = createMockRes();
@@ -156,7 +159,7 @@ describe("Review Moderation & Guest Submission Flow", () => {
         assert.equal(res.data.review.isApproved, true);
 
         // Now public getProductReviews must show the approved review
-        const pubReq = {
+        const pubReq = { ...scope,
             params: { id: sampleProduct._id.toString() },
             query: {},
         };
@@ -165,18 +168,19 @@ describe("Review Moderation & Guest Submission Flow", () => {
 
         assert.equal(pubRes.statusCode, 200);
         assert.equal(pubRes.data.reviews.length, 1);
-        assert.equal(pubRes.data.reviews[0].user.name, "Pooja Sharma");
+        assert.equal(pubRes.data.reviews[0].userName, "Pooja Sharma");
 
-        // Product stats must be updated
-        const prod = await Product.findById(sampleProduct._id);
+        assert.equal(pubRes.data.reviews[0].userEmail, undefined);
+        assert.equal((await Product.findById(sampleProduct._id)).numReviews, 0);
+        const [prod] = await ratingsFor(scope, [{ _id: sampleProduct._id }]);
         assert.equal(prod.numReviews, 1);
         assert.equal(prod.averageRating, 5);
     });
 
     test("5. Admin disapproves review -> review disappears from public list and rating resets", async () => {
-        const req = {
+        const req = { ...scope,
             params: { id: submittedReviewId },
-            body: { status: "rejected" },
+            body: { storeId: "handloomer", status: "rejected" },
             user: adminUser,
         };
         const res = createMockRes();
@@ -187,8 +191,10 @@ describe("Review Moderation & Guest Submission Flow", () => {
         assert.equal(res.data.review.status, "rejected");
         assert.equal(res.data.review.isApproved, false);
 
+        const [rating] = await ratingsFor(scope, [{ _id: sampleProduct._id }]);
+        assert.equal(rating.numReviews, 0);
         // Verify public list is now empty again
-        const pubReq = {
+        const pubReq = { ...scope,
             params: { id: sampleProduct._id.toString() },
             query: {},
         };

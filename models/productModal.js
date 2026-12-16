@@ -167,6 +167,9 @@ productSchema.index(
 );
 
 // Scalar indexes for efficient exact match filtering
+// Include the same tie-breaker used by paginated storefront queries.
+productSchema.index({ createdAt: -1, _id: 1 });
+productSchema.index({ isFeatured: -1, isNewArrival: -1, createdAt: -1, _id: 1 });
 productSchema.index({ category: 1 });
 productSchema.index({ price: 1 });
 productSchema.index({ color: 1 });

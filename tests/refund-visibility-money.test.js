@@ -236,6 +236,7 @@ describe("ISSUE 2: Cancellation Email Refund Amount Formatting", () => {
 
     test("ACCEPTANCE TEST: ₹1 refund (refund.amountPaise = 100) says 'Refund of ₹1', NOT 'Refund of ₹100'", async () => {
         const order = {
+            storeId: "handloomer",
             orderId: "ORD-1RUPEE-TEST",
             shippingAddress: { firstName: "Aarav", email: "aarav@example.com" },
             cancellation: { reason: "Changed mind", status: "completed" },
@@ -254,6 +255,7 @@ describe("ISSUE 2: Cancellation Email Refund Amount Formatting", () => {
 
     test("50 paise refund says 'Refund of ₹0.50'", async () => {
         const order = {
+            storeId: "handloomer",
             orderId: "ORD-50P-TEST",
             shippingAddress: { firstName: "Priya", email: "priya@example.com" },
             cancellation: { reason: "Damaged", status: "completed" },
@@ -270,6 +272,7 @@ describe("ISSUE 2: Cancellation Email Refund Amount Formatting", () => {
 
     test("150 paise refund says 'Refund of ₹1.50'", async () => {
         const order = {
+            storeId: "handloomer",
             orderId: "ORD-150P-TEST",
             shippingAddress: { firstName: "Rohan", email: "rohan@example.com" },
             cancellation: { reason: "Wrong item", status: "completed" },
@@ -286,6 +289,7 @@ describe("ISSUE 2: Cancellation Email Refund Amount Formatting", () => {
 
     test("Standard ₹2,499 refund (249900 paise) says 'Refund of ₹2,499'", async () => {
         const order = {
+            storeId: "handloomer",
             orderId: "ORD-2499-TEST",
             shippingAddress: { firstName: "Ananya", email: "ananya@example.com" },
             cancellation: { reason: "Duplicate order", status: "completed" },
@@ -302,6 +306,7 @@ describe("ISSUE 2: Cancellation Email Refund Amount Formatting", () => {
 
     test("COD cancellation says 'Cash on Delivery (no payment was collected)' without monetary refund note", async () => {
         const order = {
+            storeId: "handloomer",
             orderId: "ORD-COD-CANCEL-TEST",
             shippingAddress: { firstName: "Sunil", email: "sunil@example.com" },
             cancellation: { reason: "Mistake", status: "completed" },
@@ -321,6 +326,7 @@ describe("ISSUE 2: Cancellation Email Refund Amount Formatting", () => {
 describe("Customer Order Summaries & Zero-Payable Separation", () => {
     test("Zero-payable 100% coupon order is explicitly marked isZeroPayable: true", () => {
         const order = {
+            storeId: "handloomer",
             orderId: "ORD-ZERO-001",
             _id: "mongo-zero-1",
             status: "placed",
@@ -340,6 +346,7 @@ describe("Customer Order Summaries & Zero-Payable Separation", () => {
 
     test("Standard paid order (₹2,499) is NOT zero-payable", () => {
         const order = {
+            storeId: "handloomer",
             orderId: "ORD-STANDARD-001",
             _id: "mongo-std-1",
             status: "placed",

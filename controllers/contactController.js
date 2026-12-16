@@ -1,12 +1,17 @@
+import { ExpiringMap } from "../utils/expiringMap.js";
+import { getStore, requestStoreId } from "../config/stores.js";
+import { reportingScope } from "../services/adminReporting.js";
 import Contact from "../models/contactModal.js";
 import AppError from "../utils/AppError.js";
 import asyncHandler from "../utils/asyncHandler.js";
-import { escapeHtml } from "../utils/security.js";
+
 
 // In-memory sliding rate limiter: IP -> timestamps[]
-const rateLimitMap = new Map();
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const RATE_LIMIT_MAX_SUBMISSIONS = 5;
+// Never evict active limits to free space. Forget each store/IP after
+// the last accepted timestamp leaves the sliding window.
+const rateLimitMap = new ExpiringMap(RATE_LIMIT_WINDOW_MS);
 
 const isRateLimited = (ip) => {
     if (!ip) return false;
@@ -27,7 +32,8 @@ const isRateLimited = (ip) => {
 const submitContactMessage = asyncHandler(async (req, res) => {
     const ip = req.ip || req.headers["x-forwarded-for"] || "unknown";
 
-    if (isRateLimited(ip)) {
+    const store = getStore(requestStoreId(req));
+    if (isRateLimited(store.id + "/" + ip)) {
         throw new AppError("Too many contact submissions. Please wait a few minutes before trying again.", 429);
     }
 
@@ -44,7 +50,7 @@ const submitContactMessage = asyncHandler(async (req, res) => {
         throw new AppError("Email is required", 400);
     }
     const cleanEmail = email.trim().toLowerCase();
-    const emailRegex = /^\S+@\S+\.\S+$/;
+    const emailRegex = /^[^\s@,;<>?]+@[^\s@,;<>?]+\.[^\s@,;<>?]+$/;
     if (!emailRegex.test(cleanEmail) || cleanEmail.length > 100) {
         throw new AppError("Please provide a valid email address", 400);
     }
@@ -70,10 +76,11 @@ const submitContactMessage = asyncHandler(async (req, res) => {
 
     // Persist contact message durably
     const contact = await Contact.create({
-        name: escapeHtml(name.trim()),
+        storeId: store.id,
+        name: name.trim(),
         email: cleanEmail,
-        phone: escapeHtml(cleanPhone),
-        message: escapeHtml(cleanMessage),
+        phone: cleanPhone,
+        message: cleanMessage,
         ip,
         status: "new",
     });
@@ -84,10 +91,11 @@ const submitContactMessage = asyncHandler(async (req, res) => {
             const { getTransporter } = await import("../services/emailService.js");
             const transporter = getTransporter();
             transporter.sendMail({
-                from: `"The Handloomer" <${process.env.EMAIL_USER}>`,
+                from: `"${store.name}" <${process.env.EMAIL_USER}>`,
+                replyTo: store.supportEmail,
                 to: cleanEmail,
-                subject: "We received your message — The Handloomer",
-                text: `Dear ${name.trim()},\n\nThank you for reaching out to The Handloomer. We have received your inquiry and our artisan support team will get back to you shortly.\n\nWarm regards,\nThe Handloomer Team`,
+                subject: "We received your message — " + store.name,
+                text: `Dear ${name.trim()},\n\nThank you for reaching out to ${store.name}. We have received your inquiry and our artisan support team will get back to you shortly.\n\nWarm regards,\n${store.name} Team`,
             }).catch((err) => console.warn("[Email] Contact acknowledgment error:", err.message));
         } catch (e) {
             console.warn("Could not send contact acknowledgment email:", e.message);
@@ -97,7 +105,7 @@ const submitContactMessage = asyncHandler(async (req, res) => {
     res.status(201).json({
         success: true,
         message: "Thank you for reaching out. We have received your message and our team will respond shortly.",
-        contactId: contact._id,
+        storeId: store.id, contactId: contact._id,
     });
 });
 
@@ -110,14 +118,15 @@ const getContactMessages = asyncHandler(async (req, res) => {
     const skip = (page - 1) * limit;
     const status = req.query.status;
 
-    const filter = {};
+    const scope = reportingScope(req.query.storeId);
+    const filter = { ...scope.match };
     if (status && ["new", "in_progress", "resolved", "archived"].includes(status)) {
         filter.status = status;
     }
 
     const [messages, total] = await Promise.all([
-        Contact.find(filter)
-            .sort({ createdAt: -1 })
+        Contact.find(filter).select("-ip -__v")
+            .sort({ createdAt: -1, _id: -1 })
             .skip(skip)
             .limit(limit)
             .lean(),
@@ -126,7 +135,7 @@ const getContactMessages = asyncHandler(async (req, res) => {
 
     res.status(200).json({
         success: true,
-        messages,
+        storeId: scope.id, messages,
         pagination: {
             page,
             limit,

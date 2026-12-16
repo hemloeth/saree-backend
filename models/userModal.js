@@ -1,3 +1,4 @@
+import { VALID_STORE_IDS } from "../config/stores.js";
 import mongoose from "mongoose";
 
 const addressSchema = new mongoose.Schema({
@@ -37,9 +38,8 @@ const wishListSchema = new mongoose.Schema({
 const userSchema = new mongoose.Schema({
     storeId: {
         type: String,
-        required: true,
-        enum: ["handloomer", "linen"],
-        default: "handloomer",
+        required: function () { return this.role !== "admin"; },
+        enum: VALID_STORE_IDS,
         index: true,
     },
     name: {
@@ -60,6 +60,7 @@ const userSchema = new mongoose.Schema({
         type: String,
         select: false,
     },
+    sessionVersion: { type: Number, default: 0 },
     passwordChangedAt: { type: Date },
     revokedTokens: {
         type: [{ jti: String, expiresAt: Date }],

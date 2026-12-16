@@ -1,5 +1,5 @@
 import express from "express";
-import productController from "../controllers/productController.js";
+import productController, { getSitemapProducts } from "../controllers/productController.js";
 import upLoadImage from "../middlewares/uploadImage.js";
 import upLoadVideo from "../middlewares/uploadVideo.js";
 import { adminProtect } from "../middlewares/adminMiddleware.js";
@@ -12,6 +12,7 @@ const router = express.Router();
 
 // Public routes
 router.get("/allproducts", getAllProducts);
+router.get("/sitemap-keys", getSitemapProducts);
 router.get("/filters", getFilters);
 router.get("/by-sku/:sku", getProductBySku);
 router.get("/by-slug/:slug", getProductBySlug);

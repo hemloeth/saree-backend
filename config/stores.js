@@ -1,3 +1,16 @@
+import "dotenv/config";
+
+const prod = process.env.NODE_ENV === "production";
+function origin(value) {
+  const url = new URL(value);
+  const local = !prod && ["localhost", "127.0.0.1"].includes(url.hostname);
+  if ((url.protocol !== "https:" && !(local && url.protocol === "http:")) ||
+      url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("Invalid storefront origin");
+  }
+  return url.origin;
+}
+
 /**
  * Centralized Store Configuration
  * 
@@ -13,6 +26,7 @@
 export const STORES = {
   handloomer: {
     id: "handloomer",
+    logoFile: "handloomer.jpg",
     name: "Handloomer",
     brandTitle: "MS HANDLOOM",
     legalName: "MS Handloom Weaving Co.",
@@ -21,8 +35,6 @@ export const STORES = {
     allowedOrigins: [
       "https://handloomer.com",
       "https://www.handloomer.com",
-      "http://localhost:3000",
-      "http://127.0.0.1:3000",
     ],
     supportEmail: "support@handloomer.com",
     supportPhone: "+91 98765 43210",
@@ -32,6 +44,7 @@ export const STORES = {
   },
   linen: {
     id: "linen",
+    logoFile: "linen.png",
     name: "House of Qalakari",
     brandTitle: "HOUSE OF QALAKARI",
     legalName: "House of Qalakari Handloom Co.",
@@ -40,12 +53,6 @@ export const STORES = {
     allowedOrigins: [
       "https://linensaree.in",
       "https://www.linensaree.in",
-      "https://linen-saree.vercel.app",
-      "https://sareeghar.com",
-      "https://www.sareeghar.com",
-      "http://localhost:3000",
-      "http://localhost:3001",
-      "http://127.0.0.1:3001",
     ],
     supportEmail: "support@linensaree.in",
     supportPhone: "+91 98765 43210",
@@ -55,68 +62,48 @@ export const STORES = {
   },
 };
 
-export const DEFAULT_STORE_ID = "handloomer";
-
-export const VALID_STORE_IDS = Object.keys(STORES);
-
-/**
- * Validates whether a store ID is recognized.
- */
-export function isValidStoreId(storeId) {
-  if (typeof storeId !== "string") return false;
-  return Boolean(STORES[storeId.trim().toLowerCase()]);
-}
-
-/**
- * Validates and normalizes a store ID.
- * Returns the store ID if valid, or the specified fallback (defaults to null).
- */
-export function toCanonicalStoreId(storeId, fallback = null) {
-  if (typeof storeId !== "string") return fallback;
-  const key = storeId.trim().toLowerCase();
-  if (STORES[key]) return key;
-  return fallback;
-}
-
-/**
- * Returns the store configuration object for a store ID, falling back to default.
- */
-export function getStore(storeId) {
-  if (typeof storeId === "string") {
-    const key = storeId.trim().toLowerCase();
-    if (STORES[key]) return STORES[key];
+// The shared API is not a customer storefront. Preview origins require explicit opt-in.
+const apiHosts = new Set(["sareeghar.com", "www.sareeghar.com"]);
+const byOrigin = new Map();
+for (const store of Object.values(STORES)) {
+  const ports = store.id === "linen" ? [3001, 3102] : [3000, 3101];
+  const dev = prod ? [] : ports.flatMap(port => ["http://localhost:" + port, "http://127.0.0.1:" + port]);
+  const extra = (process.env[store.id.toUpperCase() + "_EXTRA_ORIGINS"] || "").split(",").map(x => x.trim()).filter(Boolean);
+  // Both storefronts dispatch from the same warehouse.
+  store.pickupLocation = process.env.SHIPROCKET_PICKUP_LOCATION?.trim() || "Primary";
+  store.pickupPincode = process.env.SHIPROCKET_PICKUP_PINCODE?.trim() || "812002";
+  if (!/^\d{6}$/.test(store.pickupPincode)) throw new Error("Invalid pickup PIN for " + store.id);
+  store.frontendUrl = origin(store.frontendUrl);
+  store.invoicePrefix = store.orderPrefix + "-INV";
+  store.allowedOrigins = Object.freeze([...new Set([...store.allowedOrigins, store.frontendUrl, ...extra, ...dev].map(origin))]);
+  for (const url of store.allowedOrigins) {
+    if (apiHosts.has(new URL(url).hostname.replace(/\.$/, ""))) throw new Error("API host cannot be a storefront");
+    if (byOrigin.has(url)) throw new Error("Overlapping storefront origins: " + url);
+    byOrigin.set(url, store);
   }
-  return STORES[DEFAULT_STORE_ID];
+  Object.freeze(store);
 }
-
+Object.freeze(STORES);
+export const VALID_STORE_IDS = Object.freeze(Object.keys(STORES));
+export function toCanonicalStoreId(value) {
+  const key = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return Object.hasOwn(STORES, key) ? key : null;
+}
+export const isValidStoreId = value => toCanonicalStoreId(value) !== null;
+export function getStore(value) {
+  const id = toCanonicalStoreId(value);
+  if (!id) throw Object.assign(new Error("Missing or invalid store identity"), {code:"INVALID_STORE_ID", statusCode:400, isOperational:true});
+  return STORES[id];
+}
 export const getStoreConfig = getStore;
-
-/**
- * Resolves all configured origins for CORS setup.
- */
-export function getAllAllowedOrigins() {
-  const set = new Set();
-  for (const store of Object.values(STORES)) {
-    if (store && Array.isArray(store.allowedOrigins)) {
-      store.allowedOrigins.forEach((orig) => {
-        try {
-          set.add(new URL(orig).origin.toLowerCase());
-        } catch {
-          set.add(orig.toLowerCase());
-        }
-      });
-    }
-  }
-  return Array.from(set);
+export const getAllAllowedOrigins = () => [...byOrigin.keys()];
+export function storeForOrigin(value, referer = false) {
+  try {
+    const url = new URL(value);
+    if (url.username || url.password || (!referer && url.origin !== value)) return null;
+    return byOrigin.get(url.origin) || null;
+  } catch { return null; }
 }
-
-export default {
-  STORES,
-  DEFAULT_STORE_ID,
-  VALID_STORE_IDS,
-  isValidStoreId,
-  toCanonicalStoreId,
-  getStore,
-  getStoreConfig,
-  getAllAllowedOrigins,
-};
+export const requestStoreId = req => getStore(req.store?.id).id;
+export const customerCookieName = req => requestStoreId(req) + "_customer_session";
+export default { STORES, VALID_STORE_IDS, toCanonicalStoreId, isValidStoreId, getStore, getStoreConfig, getAllAllowedOrigins };

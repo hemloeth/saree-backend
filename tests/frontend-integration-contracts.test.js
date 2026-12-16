@@ -38,6 +38,7 @@ const createMockReqRes = ({
     let statusCode = 200;
     let jsonBody = null;
     const res = {
+        set: (key,value) => { res[key] = value; return res; },
         status: (code) => {
             statusCode = code;
             return res;
@@ -46,7 +47,7 @@ const createMockReqRes = ({
             jsonBody = data;
             return res;
         },
-        cookie: () => {},
+        cookie: (key, value, options) => { res.issued = {key, value, options}; },
     };
     return { req, res, getStatus: () => statusCode, getJson: () => jsonBody };
 };
@@ -204,7 +205,10 @@ test("3. Same-email customer on different stores authenticates strictly within s
         assert.equal(data.user.storeId, "linen");
 
         // Verify generated token contains linen storeId claim
-        const decoded = jwt.decode(data.token);
+        assert.equal(data.token, undefined);
+        assert.equal(res.issued.key, "linen_customer_session");
+        assert.equal(res.issued.options.httpOnly, true);
+        const decoded = jwt.decode(res.issued.value);
         assert.equal(decoded.storeId, "linen");
         assert.equal(decoded.id, linenUserId.toString());
     } finally {
@@ -517,8 +521,8 @@ test("12. Order Tracking: Returns normalized response format with order status a
             return {
                 _id: orderDocId,
                 orderId: "LS-20261112-TRACK01",
-                orderStatus: "shipped",
-                paymentStatus: "paid",
+                status: "shipped",
+                payment: { method: "prepaid", status: "pending" },
                 storeId: "linen",
                 user: customerId,
                 shiprocket: {
@@ -546,7 +550,10 @@ test("12. Order Tracking: Returns normalized response format with order status a
 
         assert.equal(getStatus(), 200);
         const data = getJson();
-        assert.ok(data.order || data.tracking || data.status);
+        assert.equal(data.storeId, "linen");
+        assert.equal(data.tracking.awb, "AWB123456789");
+        assert.equal(data.tracking.current_status, "shipped");
+        assert.equal(res["Cache-Control"], "private, no-store");
     } finally {
         Order.findOne = originalFindOne;
     }

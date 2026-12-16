@@ -1,3 +1,4 @@
+import { ExpiringMap } from "../utils/expiringMap.js";
 /**
  * SHIPROCKET TRACKING NORMALIZER — the single provider normalization layer.
  *
@@ -428,17 +429,7 @@ export function sanitizeTrackingForPublic(raw) {
 // blocking the page or showing nothing.
 // ---------------------------------------------------------------------------
 const CACHE_TTL_MS = Number(process.env.TRACKING_CACHE_TTL_MS || 30000);
-const cache = new Map(); // key -> { at, value }
-
-function cacheGet(key) {
-    const hit = cache.get(key);
-    if (!hit) return null;
-    if (Date.now() - hit.at > CACHE_TTL_MS) {
-        cache.delete(key);
-        return null;
-    }
-    return hit.value;
-}
+const cache = new ExpiringMap(CACHE_TTL_MS, 500);
 
 /**
  * Resolve tracking with graceful degradation.
@@ -449,12 +440,12 @@ function cacheGet(key) {
  */
 export async function resolveTracking(key, fetcher, fallbackRaw = null) {
     if (!key) return normalizeTrackingResult(fallbackRaw);
-    const cached = cacheGet(key);
+    const cached = cache.get(key);
     if (cached) return cached;
     try {
         const raw = await fetcher();
         const norm = normalizeTrackingResult(raw);
-        if (norm) cache.set(key, { at: Date.now(), value: norm });
+        if (norm) cache.set(key, norm);
         return norm || normalizeTrackingResult(fallbackRaw);
     } catch (err) {
         // Provider failed / timed out — serve last-known state, never block.

@@ -1,148 +1,73 @@
-import jwt from 'jsonwebtoken';
-import User from '../models/userModal.js';
-import { toCanonicalStoreId, DEFAULT_STORE_ID } from '../config/stores.js';
+import { createSecretKey } from "node:crypto";
+import jwt from "jsonwebtoken";
+import User from "../models/userModal.js";
+import { customerCookieName, toCanonicalStoreId } from "../config/stores.js";
 
-const parseCookies = (cookieHeader) => {
-    const list = {};
-    if (!cookieHeader) return list;
-    cookieHeader.split(";").forEach(cookie => {
-        const parts = cookie.split("=");
-        list[parts.shift().trim()] = decodeURIComponent(parts.join("="));
-    });
-    return list;
-};
+export function customerToken(req) {
+    const auth = req.headers.authorization;
+    if (auth?.startsWith("Bearer ")) return auth.slice(7);
+    const key = customerCookieName(req);
+    if (req.cookies) return req.cookies[key];
+    return req.headers.cookie?.split(";").map(s => s.trim()).find(s => s.startsWith(key + "="))?.slice(key.length + 1);
+}
 
-const protect = async (req, res, next) => {
-    try {
-        const authHeader = req.headers.authorization;
-        const cookies = parseCookies(req.headers.cookie);
+// jsonwebtoken otherwise parses the same secret as a possible asymmetric
+// key on every request. Only the signing key is reused, never a user session.
+let secret;
+let key;
+function verificationKey() {
+    const value = process.env.JWT_SECRET;
+    if (!value) throw new Error("Missing JWT secret");
+    if (value !== secret) {
+        key = createSecretKey(Buffer.from(value));
+        secret = value;
+    }
+    return key;
+}
 
-        let token = null;
-        if (authHeader && authHeader.startsWith("Bearer ")) {
-            token = authHeader.split(" ")[1];
-        } else if (cookies.auth_token) {
-            token = cookies.auth_token;
-        }
-
-        // 1. Check if token exists
-        if (!token) {
-            return res.status(401).json({ success: false, message: "Not authorized, no token" });
-        }
-
-        // 2. Verify token (Synchronous, throws error if invalid)
-        const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
-
-        // 3. Find user and attach to request object
-        const user = await User.findById(decoded.id).select("-password +revokedTokens");
-        if (!user) {
-            return res.status(401).json({ success: false, message: "Not authorized, user not found" });
-        }
-
-        // 4. Reject explicitly revoked sessions (logged-out tokens).
-        if (decoded.jti && Array.isArray(user.revokedTokens) &&
-            user.revokedTokens.some(t => t.jti === decoded.jti)) {
-            return res.status(401).json({ success: false, message: "Session expired. Please log in again." });
-        }
-
-        // 5. Reject tokens issued before the password was last changed, so a
-        //    reset/password change invalidates every previously active session.
-        if (user.passwordChangedAt &&
-            (Math.floor(user.passwordChangedAt.getTime() / 1000) - 2) > decoded.iat) {
-            return res.status(401).json({ success: false, message: "Session expired. Please log in again." });
-        }
-
-        // 6. Cross-store boundary check:
-        // Admins are centralized and can access any store context.
-        // Regular customers are strictly bound to their registering store.
-        if (user.role !== "admin" && req.store) {
-            const userStore = toCanonicalStoreId(user.storeId, DEFAULT_STORE_ID);
-            const requestStore = toCanonicalStoreId(req.store.id, DEFAULT_STORE_ID);
-            if (userStore !== requestStore) {
-                return res.status(401).json({
-                    success: false,
-                    message: "Session belongs to another store. Please log in to this store.",
-                    code: "CROSS_STORE_SESSION_FORBIDDEN"
-                });
+function authenticate(optional, extra = "") {
+    return async (req, res, next) => {
+        const deny = (code = "SESSION_EXPIRED") => {
+            if (token && !req.headers.authorization && code === "SESSION_EXPIRED") {
+                res.clearCookie?.(customerCookieName(req), { httpOnly: true, secure: process.env.NODE_ENV === "production" });
             }
-        }
+            return res.status(401).json({ success: false, code, message: "Please sign in again to this store." });
+        };
+        const expected = req.headers["x-customer-id"];
+        const token = customerToken(req);
+        if (!token) return optional && (!expected || expected === "guest") ? next() : deny();
+        if (expected === "guest") return deny("CUSTOMER_CHANGED");
+        let decoded;
+        try {
+            decoded = jwt.verify(token, verificationKey(), { algorithms: ["HS256"] });
+        } catch { return deny(); }
 
-        req.user = user;
-
-        // 7. Move to the next middleware/controller
-        next();
-
-    } catch (error) {
-        console.error(error);
-        return res.status(401).json({ success: false, message: "Not authorized, token failed" });
-    }
-};
-
-const optionalProtect = async (req, res, next) => {
-    try {
-        const authHeader = req.headers.authorization;
-        const cookies = parseCookies(req.headers.cookie);
-
-        let token = null;
-        if (authHeader && authHeader.startsWith("Bearer ")) {
-            token = authHeader.split(" ")[1];
-        } else if (cookies.auth_token) {
-            token = cookies.auth_token;
-        }
-
-        if (!token) {
-            return next(); // No token provided, proceed as guest
-        }
-
-        const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
-        const user = await User.findById(decoded.id).select("-password +revokedTokens");
-
-        if (!user) {
-            return next(); // Stale token for deleted user, proceed as guest
-        }
-
-        // Check if token was explicitly revoked
-        const revoked = decoded.jti && Array.isArray(user.revokedTokens) &&
-            user.revokedTokens.some(t => t.jti === decoded.jti);
-        if (revoked) {
-            return next(); // Revoked session, proceed as guest
-        }
-
-        // Check if token was issued before password change
-        const stale = user.passwordChangedAt &&
-            (Math.floor(user.passwordChangedAt.getTime() / 1000) - 2) > decoded.iat;
-        if (stale) {
-            return next(); // Expired password, proceed as guest
-        }
-
-        // Cross-store check:
-        // If a customer provides a valid token for Store A while on Store B,
-        // REJECT explicitly so they do not unintentionally place a guest order
-        // thinking they are authenticated.
-        if (user.role !== "admin" && req.store) {
-            const userStore = toCanonicalStoreId(user.storeId, DEFAULT_STORE_ID);
-            const requestStore = toCanonicalStoreId(req.store.id, DEFAULT_STORE_ID);
-            if (userStore !== requestStore) {
-                return res.status(401).json({
-                    success: false,
-                    message: "Session belongs to another store. Please log in to this store.",
-                    code: "CROSS_STORE_SESSION_FORBIDDEN"
-                });
+        const storeId = toCanonicalStoreId(req.store?.id);
+        if (!storeId || decoded.storeId !== storeId) return deny("CROSS_STORE_SESSION_FORBIDDEN");
+        if (!decoded.jti || !decoded.id) return deny();
+        if (expected && expected !== decoded.id) return deny("CUSTOMER_CHANGED");
+        try {
+            const user = await User.findById(decoded.id)
+                .select("storeId role name email sessionVersion +revokedTokens " + extra)
+                .lean();
+            if (!user || user.role !== "user") return deny();
+            if (user.storeId !== storeId) return deny("CROSS_STORE_SESSION_FORBIDDEN");
+            if (decoded.sessionVersion !== (user.sessionVersion ?? 0) ||
+                user.revokedTokens?.some(t => t.jti === decoded.jti)) return deny();
+            delete user.revokedTokens;
+            if (extra === "cart") {
+                req.authCart = user.cart || [];
+                delete user.cart;
             }
-        }
+            if (extra === "phone address") req.authProfile = user;
+            req.user = user;
+            res.set?.("Cache-Control", "private, no-store");
+            return next();
+        } catch (err) { return next(err); }
+    };
+}
 
-        req.user = user;
-        next();
-    } catch (error) {
-        // If token verification fails (e.g. malformed or expired), proceed as guest
-        next();
-    }
-};
-
-const adminOnly = (req, res, next) => {
-    if (!req.user || req.user.role !== "admin") {
-        return res.status(403).json({ success: false, message: "Access denied. Administrative privileges required." });
-    }
-    next();
-};
-
-export { protect, optionalProtect, adminOnly };
+export const protect = authenticate(false);
+export const protectCartRead = authenticate(false, "cart");
+export const protectProfile = authenticate(false, "phone address");
+export const optionalProtect = authenticate(true);

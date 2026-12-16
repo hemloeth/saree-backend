@@ -1,7 +1,9 @@
+import { VALID_STORE_IDS } from "../config/stores.js";
 import mongoose from "mongoose";
 
 const contactSchema = new mongoose.Schema(
     {
+        storeId: { type: String, required: true, enum: VALID_STORE_IDS },
         name: {
             type: String,
             required: [true, "Name is required"],
@@ -44,6 +46,7 @@ const contactSchema = new mongoose.Schema(
     }
 );
 
+contactSchema.index({ storeId: 1, createdAt: -1, _id: -1 });
 contactSchema.index({ createdAt: -1 });
 contactSchema.index({ status: 1 });
 

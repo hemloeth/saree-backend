@@ -2,6 +2,55 @@ import nodemailer from "nodemailer";
 import dns from "dns";
 import { formatPaiseAsINR, toPaise } from "../utils/security.js";
 import { getStoreConfig } from "../config/stores.js";
+import { readFileSync } from "node:fs";
+
+function orderRecipient(order) {
+    const address = order.notificationEmail || (!order.user ? order.shippingAddress?.email : null);
+    if (typeof address !== "string" || !/^[^\s@,;<>]+@[^\s@,;<>]+$/.test(address)) {
+        throw Object.assign(new Error("Missing or ambiguous order notification address"), { permanent: true });
+    }
+    return address;
+}
+
+function trackingLink(store, order) {
+    const url = new URL("/track-order", store.frontendUrl);
+    url.searchParams.set("orderId", order.orderId);
+    return escapeHtml(url.href);
+}
+
+// Embed the same storefront mark in offline invoices and email. No tracking pixel.
+async function sendStoreMail(transporter, store, mail) {
+    const cid = "logo@" + store.domain;
+    const logo = { filename: store.logoFile, content: readFileSync(new URL("../assets/brands/" + store.logoFile, import.meta.url)), cid };
+    const header = '<div style="text-align:center;padding:16px"><a href="' + store.frontendUrl +
+        '"><img alt="' + escapeHtml(store.name) + '" src="cid:' + cid + '" width="148"></a></div>';
+    const footer = '<p style="text-align:center;font:13px Arial;color:#465951">' +
+        escapeHtml(store.name) + ' &middot; <a href="mailto:' + store.supportEmail + '">' +
+        store.supportEmail + '</a> &middot; <a href="' + store.frontendUrl + '">' + store.domain + '</a></p>';
+    const info = await transporter.sendMail({
+        ...mail, replyTo:store.supportEmail, html:header + mail.html + footer,
+        attachments:[...(mail.attachments || []),logo],
+    });
+    if (info.rejected?.length && !info.accepted?.length) throw Object.assign(new Error("SMTP rejected recipients"), { permanent:true });
+    return info;
+}
+
+export async function sendRefundProcessedEmail(order, amountPaise) {
+    const store = getStoreConfig(order.storeId);
+    if (!Number.isSafeInteger(amountPaise) || amountPaise < 1) throw new Error("Missing verified refund amount");
+    const amount = formatPaiseAsINR(amountPaise);
+    const info = await sendStoreMail(getTransporter(), store, {
+        from: '"' + store.name + '" <' + process.env.EMAIL_USER + '>',
+        to: orderRecipient(order),
+        subject: "Refund processed - " + order.orderId + " - " + store.name,
+        html: '<div style="font:16px Arial;max-width:580px;margin:auto"><h2>Refund processed</h2>' +
+            '<p>The payment provider confirmed a refund of ₹' + amount + ' for order <b>' +
+            escapeHtml(order.orderId) + '</b>. Your bank may take additional time to show the credit.</p>' +
+            '<p><a href="' + trackingLink(store,order) + '">View order status</a></p></div>',
+    });
+    return {status:"sent",messageId:info.messageId};
+}
+
 
 // Force Node.js to prefer IPv4 DNS resolution globally. This completely eliminates ENETUNREACH 
 // errors when attempting to connect to Google SMTP servers in IPv6-unsupported container networks (like Render).
@@ -82,12 +131,12 @@ export const sendOrderConfirmationEmail = async (order, pdfBuffer) => {
         const store = getStoreConfig(order?.storeId);
         const storeUrl = store.frontendUrl;
         const storeName = store.name;
-        const brandTitle = store.invoiceHeader || store.name;
+        const brandTitle = store.name;
 
         const safeFirstName = escapeHtml(order.shippingAddress?.firstName || "Customer");
         const safeLastName = escapeHtml(order.shippingAddress?.lastName || "");
         const safeOrderId = escapeHtml(order.orderId || "");
-        const safeEmail = order.shippingAddress?.email || "";
+        const safeEmail = orderRecipient(order);
         const safeAddress = escapeHtml(order.shippingAddress?.address || "");
         const safeCity = escapeHtml(order.shippingAddress?.city || "");
         const safeState = escapeHtml(order.shippingAddress?.state || "");
@@ -114,14 +163,14 @@ export const sendOrderConfirmationEmail = async (order, pdfBuffer) => {
         const attachments = [];
         if (hasValidPdf) {
             attachments.push({
-                filename: `Invoice_${order.orderId}.pdf`,
+                filename: store.invoicePrefix + "-" + order.orderId + ".pdf",
                 content: pdfBuffer,
             });
         }
 
         const invoiceNote = hasValidPdf
             ? `<p style="margin-top: 30px; font-size: 14px; color: #666;">Please find your detailed invoice attached to this email.</p>`
-            : `<p style="margin-top: 30px; font-size: 14px; color: #666;">Your invoice will be included with your shipment and is available in your order tracking dashboard.</p>`;
+            : `<p style="margin-top: 30px; font-size: 14px; color: #666;">Please contact our support team if you need an invoice copy.</p>`;
 
         const mailOptions = {
             from: `"${storeName}" <${process.env.EMAIL_USER}>`,
@@ -183,11 +232,11 @@ export const sendOrderConfirmationEmail = async (order, pdfBuffer) => {
                         ${invoiceNote}
 
                         <div style="text-align: center; margin: 35px 0 15px;">
-                            <a href="${storeUrl}/orders" style="background-color: #8B7355; color: #ffffff; padding: 14px 28px; text-decoration: none; font-size: 14px; font-weight: bold; letter-spacing: 1px; text-transform: uppercase; border-radius: 4px; display: inline-block;">
-                                View Your Order
+                            <a href="${trackingLink(store, order)}" style="background-color: #8B7355; color: #ffffff; padding: 14px 28px; text-decoration: none; font-size: 14px; font-weight: bold; letter-spacing: 1px; text-transform: uppercase; border-radius: 4px; display: inline-block;">
+                                Track Your Order
                             </a>
                             <p style="margin-top: 10px; font-size: 12px; color: #777;">
-                                Track fulfillment status, download invoice, and access order history anytime.
+                                Enter the email that received this message to see tracking updates.
                             </p>
                         </div>
                     </div>
@@ -196,7 +245,7 @@ export const sendOrderConfirmationEmail = async (order, pdfBuffer) => {
             attachments,
         };
 
-        const info = await transporter.sendMail(mailOptions);
+        const info = await sendStoreMail(transporter, store, mailOptions);
         if (info.rejected && info.rejected.length > 0 && (!info.accepted || info.accepted.length === 0)) {
             throw Object.assign(new Error(`SMTP rejected all recipients: ${info.rejected.join(", ")}`), { permanent: true });
         }
@@ -242,7 +291,7 @@ export const sendShippingUpdateEmail = async (order, status) => {
         return sendOrderCancelledEmail(order);
     }
 
-    if (status !== "shipped" && status !== "out_for_delivery" && status !== "delivered") {
+    if (status !== "in_transit" && status !== "shipped" && status !== "out_for_delivery" && status !== "delivered") {
         return { status: "skipped", reason: "status_not_emailed" };
     }
 
@@ -261,9 +310,12 @@ export const sendShippingUpdateEmail = async (order, status) => {
     const store = getStoreConfig(order?.storeId);
     const storeUrl = store.frontendUrl;
     const storeName = store.name;
-    const brandTitle = store.invoiceHeader || store.name;
+    const brandTitle = store.name;
 
-    if (status === "shipped") {
+    if (status === "in_transit") {
+        subject = "Your order " + order.orderId + " is in transit - " + storeName;
+        statusMessage = "Your parcel is on its way. Check tracking for the latest scan.";
+    } else if (status === "shipped") {
         subject = `Your Order ${order.orderId} has Shipped! — ${storeName}`;
         statusMessage = "Good news! Your order has been packed and handed over to our delivery partner.";
     } else if (status === "out_for_delivery") {
@@ -278,7 +330,7 @@ export const sendShippingUpdateEmail = async (order, status) => {
 
     const mailOptions = {
         from: `"${storeName}" <${process.env.EMAIL_USER}>`,
-        to: order.shippingAddress?.email,
+        to: orderRecipient(order),
         subject: subject,
         html: `
             <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; color: #333;">
@@ -302,10 +354,10 @@ export const sendShippingUpdateEmail = async (order, status) => {
                         ` : ""}
                     </div>
                     
-                    <p style="margin-bottom: 20px;">You can track your order live on our website.</p>
+                    <p style="margin-bottom: 20px;">Use this email address and your order number to check delivery updates.</p>
                     <div style="text-align: center; margin: 25px 0 15px;">
-                        <a href="${storeUrl}/orders" style="background-color: #8B7355; color: #ffffff; padding: 12px 26px; text-decoration: none; font-size: 13px; font-weight: bold; letter-spacing: 1px; text-transform: uppercase; border-radius: 4px; display: inline-block;">
-                            View Order Details
+                        <a href="${trackingLink(store, order)}" style="background-color: #8B7355; color: #ffffff; padding: 12px 26px; text-decoration: none; font-size: 13px; font-weight: bold; letter-spacing: 1px; text-transform: uppercase; border-radius: 4px; display: inline-block;">
+                            Track Your Order
                         </a>
                     </div>
                 </div>
@@ -314,7 +366,7 @@ export const sendShippingUpdateEmail = async (order, status) => {
     };
 
     try {
-        const info = await transporter.sendMail(mailOptions);
+        const info = await sendStoreMail(transporter, store, mailOptions);
         if (info.rejected && info.rejected.length > 0 && (!info.accepted || info.accepted.length === 0)) {
             throw Object.assign(new Error(`SMTP rejected all recipients: ${info.rejected.join(", ")}`), { permanent: true });
         }
@@ -335,7 +387,7 @@ export const sendOrderCancelledEmail = async (order) => {
         throw Object.assign(new Error("[Email] EMAIL_USER/EMAIL_PASS not set — cannot send cancellation email"), { permanent: true });
     }
 
-    const recipientEmail = order.shippingAddress?.email;
+    const recipientEmail = orderRecipient(order);
     if (!recipientEmail) {
         console.warn(`[Email] Skipping cancellation email for order ${order.orderId}: no recipient email address`);
         return { status: "skipped", reason: "no_recipient_email" };
@@ -348,7 +400,7 @@ export const sendOrderCancelledEmail = async (order) => {
     const store = getStoreConfig(order?.storeId);
     const storeUrl = store.frontendUrl;
     const storeName = store.name;
-    const brandTitle = store.invoiceHeader || store.name;
+    const brandTitle = store.name;
 
     const isPaid = (order.payment?.method !== "cod") && (order.payment?.status === "paid" || order.payment?.status === "refunded" || (order.payment?.amountPaid > 0));
     
@@ -365,6 +417,11 @@ export const sendOrderCancelledEmail = async (order) => {
     }
 
     const refundFormatted = formatPaiseAsINR(refundPaise);
+    const refundMessage = order.refund?.status === "processed" && order.refund?.finalized
+        ? "Refund of ₹" + refundFormatted + " has been processed."
+        : order.refund?.status === "pending"
+          ? "Refund of ₹" + refundFormatted + " has been initiated to your original payment method."
+          : "Your payment needs a refund status check. We will email you once the provider confirms the refund.";
 
     const transporter = getTransporter();
 
@@ -395,7 +452,7 @@ export const sendOrderCancelledEmail = async (order) => {
                         ${isPaid && refundPaise > 0 ? `
                             <div style="margin-top: 12px; padding: 10px; background-color: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 4px;">
                                 <p style="margin: 0; font-size: 14px; color: #166534; font-weight: 500;">
-                                    Refund of ₹${refundFormatted} has been initiated to your original payment method. Depending on your bank, it will reflect within 5-7 business days.
+                                    ${refundMessage}
                                 </p>
                             </div>
                         ` : order.payment?.method === "cod" ? `
@@ -414,7 +471,7 @@ export const sendOrderCancelledEmail = async (order) => {
                     </p>
                     
                     <div style="text-align: center; margin: 25px 0 10px;">
-                        <a href="${storeUrl}/shop" style="background-color: #8B7355; color: #ffffff; padding: 12px 28px; text-decoration: none; font-size: 13px; font-weight: bold; letter-spacing: 1px; text-transform: uppercase; border-radius: 4px; display: inline-block;">
+                        <a href="${storeUrl}/" style="background-color: #8B7355; color: #ffffff; padding: 12px 28px; text-decoration: none; font-size: 13px; font-weight: bold; letter-spacing: 1px; text-transform: uppercase; border-radius: 4px; display: inline-block;">
                             Continue Shopping
                         </a>
                     </div>
@@ -428,7 +485,7 @@ export const sendOrderCancelledEmail = async (order) => {
     };
 
     try {
-        const info = await transporter.sendMail(mailOptions);
+        const info = await sendStoreMail(transporter, store, mailOptions);
         if (info.rejected && info.rejected.length > 0 && (!info.accepted || info.accepted.length === 0)) {
             throw Object.assign(new Error(`SMTP rejected all recipients: ${info.rejected.join(", ")}`), { permanent: true });
         }
@@ -497,7 +554,7 @@ export const sendAdminOTPEmail = async (email, otp) => {
  * @param {String} otp - 6-digit OTP code
  * @param {String} storeId - Target store ID
  */
-export const sendPasswordResetOTPEmail = async (email, otp, storeId = "handloomer") => {
+export const sendPasswordResetOTPEmail = async (email, otp, storeId) => {
     try {
         if (!process.env.EMAIL_USER || !process.env.EMAIL_PASS) {
             const msg = "[Email] Critical configuration error: EMAIL_USER or EMAIL_PASS not set";
@@ -507,7 +564,7 @@ export const sendPasswordResetOTPEmail = async (email, otp, storeId = "handloome
 
         const store = getStoreConfig(storeId);
         const storeName = store.name;
-        const brandTitle = store.invoiceHeader || store.name;
+        const brandTitle = store.name;
 
         const transporter = getTransporter();
         const safeOtp = escapeHtml(otp);
@@ -533,7 +590,7 @@ export const sendPasswordResetOTPEmail = async (email, otp, storeId = "handloome
             `,
         };
 
-        const info = await transporter.sendMail(mailOptions);
+        const info = await sendStoreMail(transporter, store, mailOptions);
         console.log(`[Email] Password Reset OTP sent successfully to ${email}: ${info.messageId}`);
         return true;
     } catch (err) {
@@ -612,7 +669,7 @@ export const sendAdminOrderNotificationEmail = async (order) => {
             `,
         };
 
-        const info = await transporter.sendMail(mailOptions);
+        const info = await sendStoreMail(transporter, store, mailOptions);
         console.log(`[Email] Admin notification sent successfully: ${info.messageId}`);
         return { status: "sent", messageId: info.messageId, accepted: info.accepted };
     } catch (err) {
@@ -623,6 +680,7 @@ export const sendAdminOrderNotificationEmail = async (order) => {
 
 export default {
     escapeHtml,
+    sendRefundProcessedEmail,
     sendOrderConfirmationEmail,
     verifyEmailConfig,
     sendShippingUpdateEmail,

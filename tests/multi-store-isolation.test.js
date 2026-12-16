@@ -82,10 +82,7 @@ test("1. Store configuration contains exactly two stores: 'handloomer' and 'line
 });
 
 test("2. Hardened Store Resolution: Validates origins, rejects invalid store IDs explicitly, and protects against suffix attacks", () => {
-    // 2a. Default store is handloomer for legacy callers without store header
-    const { req: defaultReq, res: defaultRes } = createMockReqRes({ headers: {} });
-    storeMiddleware(defaultReq, defaultRes, () => {});
-    assert.equal(defaultReq.store.id, "handloomer");
+    assert.equal(resolveStore({headers:{}}), null);
 
     // 2b. Explicit valid header
     const { req: lnReq, res: lnRes } = createMockReqRes({ headers: { "x-store-id": "linen" } });
@@ -105,20 +102,13 @@ test("2. Hardened Store Resolution: Validates origins, rejects invalid store IDs
     assert.equal(getJson().code, "INVALID_STORE_ID");
 
     // 2d. Valid origin matching
-    const { req: origReq, res: origRes } = createMockReqRes({ headers: { origin: "https://linen-saree.vercel.app" } });
+    const { req: origReq, res: origRes } = createMockReqRes({ headers: { origin: "https://linensaree.in" } });
     storeMiddleware(origReq, origRes, () => {});
     assert.equal(origReq.store.id, "linen");
 
-    // 2e. Subdomain match succeeds
-    const { req: subReq } = createMockReqRes({ headers: { origin: "https://shop.handloomer.com" } });
-    const subResolved = resolveStore(subReq);
-    assert.equal(subResolved.id, "handloomer");
-
-    // 2f. Phishing domain ending with store.domain (e.g. evilhandloomer.com)
-    // Must NOT match handloomer; must fall back safely to default store without granting evilhandloomer trust
-    const { req: attackReq } = createMockReqRes({ headers: { origin: "https://evilhandloomer.com" } });
-    const attackResolved = resolveStore(attackReq);
-    assert.equal(attackResolved.domain, "handloomer.com", "Fallback to default store");
+    for (const origin of ["https://shop.handloomer.com","https://evilhandloomer.com"]) {
+        assert.equal(resolveStore({ headers: { origin } }), null);
+    }
 });
 
 // ---------------------------------------------------------------------------
@@ -161,7 +151,8 @@ test("4. Cross-store session token rejection in protect middleware", async () =>
 
     const originalFindById = User.findById;
     User.findById = () => ({
-        select: () => Promise.resolve({
+        select() { return this; },
+        lean: async () => ({
             _id: dummyUserId,
             role: "user",
             storeId: "handloomer",
@@ -190,7 +181,7 @@ test("4. Cross-store session token rejection in protect middleware", async () =>
             store: { id: "handloomer" },
         });
         let validNextCalled = false;
-        await protect(validReq, validRes, () => { validNextCalled = true; });
+        await protect(validReq, validRes, err => { assert.ifError(err); validNextCalled = true; });
         assert.equal(validNextCalled, true, "Matching store token must proceed");
         assert.equal(validReq.user._id.toString(), dummyUserId.toString());
     } finally {

@@ -125,13 +125,7 @@ export async function deliver(job) {
 
         let result;
         if (job.kind === "order_confirmation") {
-            let pdf = null;
-            try {
-                pdf = await invoiceService.generateInvoicePDF(order);
-            } catch (pdfErr) {
-                console.warn(`[EmailWorker] Invoice PDF generation failed for order ${order.orderId}, sending without attachment:`, pdfErr.message);
-            }
-
+            const pdf = await invoiceService.generateInvoicePDF(order);
             if (ownershipLost) {
                 console.warn(`[EmailWorker] Ownership lost after PDF generation for job ${job._id}. Halting before SMTP send.`);
                 return;
@@ -151,6 +145,9 @@ export async function deliver(job) {
         } else if (job.kind === "shipping_update") {
             if (ownershipLost) return;
             result = await emailService.sendShippingUpdateEmail(order, job.statusParam || order.status);
+        } else if (job.kind === "refund_processed") {
+            if (ownershipLost) return;
+            result = await emailService.sendRefundProcessedEmail(order, job.refundAmountPaise);
         } else if (job.kind === "order_cancelled") {
             if (ownershipLost) return;
             result = await emailService.sendOrderCancelledEmail(order);

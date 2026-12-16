@@ -1,3 +1,5 @@
+import { getStore, VALID_STORE_IDS } from "../config/stores.js";
+import { checkCreation, checkAssignment, requireMatch } from "./shipmentIdentity.js";
 /**
  * DURABLE, RESUMABLE FULFILLMENT WORKER
  * ---------------------------------------------------------------------------
@@ -29,6 +31,7 @@
  * the next run reconciles first.
  */
 import crypto from "crypto";
+import { isValidStoreId } from "../config/stores.js";
 import Order from "../models/orderModal.js";
 import shiprocket, { isPickupAlreadyEstablished } from "./shiprocket.js";
 import {
@@ -73,6 +76,7 @@ const isAmbiguous = (err) =>
 // must never be started for an order the customer/admin has asked to cancel.
 function eligibilityFilter() {
     return {
+        storeId: { $in: VALID_STORE_IDS },
         "fulfillmentHold.active": { $ne: true },
         status: { $nin: ["cancelled", "returned"] },
         "cancellation.status": { $nin: ["requested", "completed"] },
@@ -122,10 +126,10 @@ export async function claimFulfillment(orderId, claimToken = makeClaimToken(), l
 }
 
 /** Conditional write that only succeeds while WE still own the lease. */
-async function ownedUpdate(orderId, claimToken, set, push) {
+async function ownedUpdate(orderId, claimToken, set, push, expected = {}) {
     const update = { $set: { ...set, "fulfillment.updatedAt": new Date() } };
     if (push) update.$push = push;
-    return Order.updateOne({ _id: orderId, "fulfillment.lockOwner": claimToken }, update);
+    return Order.updateOne({ _id: orderId, "fulfillment.lockOwner": claimToken, ...expected }, update);
 }
 
 /**
@@ -153,6 +157,7 @@ async function releaseLease(orderId, claimToken, set = {}) {
 
 async function stageEnsureShipment(order, claimToken) {
     if (order.shiprocket?.orderId && order.shiprocket?.shipmentId) return order;
+    requireMatch(!order.shiprocket?.awbCode);
 
     // Reconcile an ambiguous previous create BEFORE attempting another. We only
     // recreate on a DEFINITIVE absence that has also aged past the grace window;
@@ -166,11 +171,15 @@ async function stageEnsureShipment(order, claimToken) {
         const lookup = await shiprocket.findShipmentByOurOrderId(order.orderId);
 
         if (lookup.outcome === "FOUND") {
+            checkCreation(order, lookup.shipment.srOrderId, lookup.shipment.shipmentId);
             const advanceRes = await Order.updateOne(
                 {
                     _id: order._id,
                     "fulfillment.lockOwner": claimToken,
                     ...eligibilityFilter(),
+                    storeId: order.storeId,
+                    "shiprocket.orderId": order.shiprocket?.orderId ?? null,
+                    "shiprocket.shipmentId": order.shiprocket?.shipmentId ?? null,
                 },
                 {
                     $set: {
@@ -200,7 +209,7 @@ async function stageEnsureShipment(order, claimToken) {
 
             // Order cancelled, hold placed, or lease lost: preserve found IDs but do not advance status
             await Order.updateOne(
-                { _id: order._id },
+                { _id: order._id, storeId: order.storeId, "shiprocket.orderId": null, "shiprocket.shipmentId": null },
                 {
                     $set: {
                         "shiprocket.orderId": lookup.shipment.srOrderId,
@@ -264,6 +273,7 @@ async function stageEnsureShipment(order, claimToken) {
         throw new Error(`Shiprocket create returned identical order/shipment ids: ${JSON.stringify(result).slice(0, 160)}`);
     }
 
+    checkCreation(order, result.order_id, result.shipment_id, result.channel_order_id);
     // Distinguish recording provider result from permission to advance fulfillment.
     // Atomically advance ONLY if the order is STILL eligible and we STILL own the lease.
     const advanceRes = await Order.updateOne(
@@ -271,6 +281,9 @@ async function stageEnsureShipment(order, claimToken) {
             _id: order._id,
             "fulfillment.lockOwner": claimToken,
             ...eligibilityFilter(),
+            storeId: order.storeId,
+            "shiprocket.orderId": order.shiprocket?.orderId ?? null,
+            "shiprocket.shipmentId": order.shiprocket?.shipmentId ?? null,
         },
         {
             $set: {
@@ -303,7 +316,7 @@ async function stageEnsureShipment(order, claimToken) {
     await Order.updateOne(
         {
             _id: order._id,
-            $or: [{ "shiprocket.orderId": null }, { "shiprocket.orderId": { $exists: false } }],
+            storeId: order.storeId, "shiprocket.orderId": null, "shiprocket.shipmentId": null,
         },
         {
             $set: {
@@ -322,6 +335,8 @@ async function stageEnsureShipment(order, claimToken) {
         throw Object.assign(new Error("order_not_found_after_create"), { code: "order_not_found" });
     }
 
+    requireMatch(fresh.storeId === order.storeId && fresh.shiprocket?.orderId === Number(result.order_id) &&
+        fresh.shiprocket?.shipmentId === Number(result.shipment_id));
     const isCancelledOrHeld =
         ["cancelled", "returned"].includes(fresh.status) ||
         ["requested", "completed"].includes(fresh.cancellation?.status) ||
@@ -375,14 +390,15 @@ async function stageAssignCourier(order, claimToken) {
     }
 
     const courier = await shiprocket.assignCourier(order.shiprocket.shipmentId, {
-        pickupPincode: process.env.SHIPROCKET_PICKUP_PINCODE || "",
+        pickupPincode: getStore(order.storeId).pickupPincode,
         deliveryPincode: order.shippingAddress.pincode,
         weight: shiprocket.calculateWeight(order),
         isCOD: order.payment.method === "cod",
     });
 
+    checkAssignment(order, courier);
     if (courier?.awbCode) {
-        await ownedUpdate(order._id, claimToken, {
+        const saved = await ownedUpdate(order._id, claimToken, {
             "shiprocket.courierName": courier.courierName,
             "shiprocket.courierCompanyId": courier.courierCompanyId,
             "shiprocket.awbCode": courier.awbCode,
@@ -390,7 +406,12 @@ async function stageAssignCourier(order, claimToken) {
             "fulfillment.stage": "courier_assigned",
             "fulfillment.stageConfirmedAt": new Date(),
             "fulfillment.lastError": null,
+        }, null, {
+            storeId: order.storeId, "shiprocket.orderId": order.shiprocket.orderId,
+            "shiprocket.shipmentId": order.shiprocket.shipmentId,
+            "shiprocket.awbCode": { $in: [null, "", courier.awbCode] },
         });
+        requireMatch(saved.matchedCount === 1);
     } else if (courier) {
         // Courier chosen but no AWB returned - serviceable, keep trying.
         await ownedUpdate(order._id, claimToken, {
@@ -423,6 +444,7 @@ async function stageGeneratePickup(order, claimToken) {
         try {
             const detail = await shiprocket.getShipmentDetail(order.shiprocket.shipmentId);
             console.log(`[Fulfillment] ${order.orderId} pickup reconciling shipment ${order.shiprocket.shipmentId}`);
+            checkAssignment(order, detail);
             if (detail?.confirmed || isPickupAlreadyEstablished(detail)) {
                 console.log(`[Fulfillment] ${order.orderId} pickup confirmed by Shiprocket`);
                 const pickupDate = detail.pickupGeneratedAt || detail.pickupScheduledAt || order.fulfillment?.pickupScheduledFor || null;
@@ -433,6 +455,7 @@ async function stageGeneratePickup(order, claimToken) {
             console.log(`[Fulfillment] ${order.orderId} pickup still unconfirmed; retry scheduled`);
             return false;
         } catch (e) {
+            if (e.code === "CARRIER_CONFLICT") throw e;
             console.log(`[Fulfillment] ${order.orderId} shipment reconcile failed`);
             return false;
         }
@@ -458,6 +481,7 @@ async function stageGeneratePickup(order, claimToken) {
         }
         throw err;
     }
+    checkAssignment(order, {shipmentId:pickup?.data?.shipment_id, awb:pickup?.data?.awb_code});
     const rejected = pickup?.data?.failed_pickup_messages?.length || pickup?.data?.error?.message;
     const scheduledDate =
         pickup?.data?.pickup_dates?.[0]?.pickup_origin_expected_date ||
@@ -536,9 +560,19 @@ export async function runFulfillmentForOrder(orderId, workerId = WORKER_ID) {
     let order = await claimFulfillment(orderId, claimToken);
     if (!order) return { claimed: false, orderId: String(orderId) };
 
+    if (!isValidStoreId(order.storeId)) {
+        await releaseLease(order._id, claimToken, { "fulfillment.stage": "manual_review", "fulfillment.lastError": "Missing or invalid store identity" });
+        return { claimed: true, stopped: true, orderId: order.orderId };
+    }
+
+    const claimedStore = order.storeId;
+    const claimedReference = order.orderId;
     const recheck = async () => {
         const cur = await Order.findById(order._id);
         if (!cur) return true; // gone
+        requireMatch(cur.storeId === claimedStore && order.storeId === claimedStore &&
+            cur.orderId === claimedReference && order.orderId === claimedReference);
+        checkAssignment(cur, { shipmentId: order.shiprocket?.shipmentId, awb: order.shiprocket?.awbCode });
         if (
             ["cancelled", "returned"].includes(cur.status) ||
             ["requested", "completed"].includes(cur.cancellation?.status) ||
@@ -585,7 +619,9 @@ export async function runFulfillmentForOrder(orderId, workerId = WORKER_ID) {
         }
         const ambiguous = isAmbiguous(err);
         const attempts = order.fulfillment?.attempts || 1;
-        const exhausted = attempts >= MAX_FULFILLMENT_ATTEMPTS;
+        const conflict = err.code === 11000 || err.code === "CARRIER_CONFLICT";
+        const exhausted = conflict || attempts >= MAX_FULFILLMENT_ATTEMPTS;
+        if (conflict) err.message = "Shipment identity conflict. Manual review required.";
         const set = {
             "fulfillment.lastError": String(err.message || err).slice(0, 400),
             "fulfillment.lockUntil": null,

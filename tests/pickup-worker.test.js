@@ -9,6 +9,7 @@ function setupMock(initialStage = "courier_assigned") {
   const mockOrder = {
     _id: "mongo_1",
     orderId: "LS-PICKUP-TEST",
+    storeId: "linen",
     status: "processing",
     payment: { method: "prepaid", status: "paid" },
     shippingAddress: { pincode: "110001" },

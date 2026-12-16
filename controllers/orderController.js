@@ -1,3 +1,6 @@
+import { reportingScope } from "../services/adminReporting.js";
+import { references, verifiedTracking, requireMatch, validAwb, trackingLink } from "../services/shipmentIdentity.js";
+import { withTransaction } from "../services/orderLifecycle.js";
 import mongoose from "mongoose";
 import bcrypt from "bcryptjs";
 import crypto from "crypto";
@@ -18,30 +21,19 @@ import { ensureGatewayOrder } from "../services/gatewayOrder.js";
 import { settleCartAfterPayment, applyCodCartAndAddress } from "../services/cartSettlement.js";
 import { executeOrderTransition } from "../services/orderTransitions.js";
 import { ensureDatabaseReady } from "../config/indexReadiness.js";
-import { toCanonicalStoreId } from "../config/stores.js";
+import { requestStoreId, isValidStoreId } from "../config/stores.js";
 import {
     reconcileOrderPayments,
-    findPaymentRefunds,
-    refundOutcome,
     RZP_OUTCOME,
-    REFUND_LIST_OUTCOME,
 } from "../services/razorpayProvider.js";
 import {
     confirmPaymentCaptured,
     expirePendingPayment,
     releaseReservation,
-    markDispatched,
     confirmPhysicalReturn,
-    requestCancellation,
-    recordCourierOutcome,
-    completeCancellation,
-    claimRefundIntent,
-    recordRefundInitiation,
-    finalizeRefundState,
-    adoptGatewayRefund,
     enqueueShippingEmail,
     enqueueEmails,
-    scheduleFulfillment,
+    triggerImmediateEmailSweep,
 } from "../services/orderLifecycle.js";
 import { runFulfillmentForOrder } from "../services/fulfillmentWorker.js";
 import {
@@ -49,6 +41,7 @@ import {
     buildCustomerCancellationSummary,
     buildCustomerRefundSummary,
     processOrderCancellation,
+    refundPaidOrder,
     calculateCancellationRefund,
 } from "../services/orderCancellation.js";
 import {
@@ -160,7 +153,7 @@ const createOrderSchema = z.object({
     // Client-generated retry key for this checkout attempt (uuid-like). Same
     // key + same payload replays the original order instead of creating a
     // second one; same key + different payload is rejected.
-    checkoutKey: z.string().trim().regex(/^[A-Za-z0-9_-]{8,64}$/).optional(),
+    checkoutKey: z.string().trim().regex(/^[A-Za-z0-9_-]{8,64}$/),
     // Guest recovery secret — generated + persisted by the CLIENT before the
     // first request. Its hash is stored as the checkout capability token, so a
     // guest can verify EVEN IF the first HTTP response was lost (the raw value
@@ -172,12 +165,26 @@ const createOrderSchema = z.object({
 const checkoutPayloadHash = (normalized) =>
     crypto.createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
 
+// Limit active writes so a burst cannot pin hundreds of concurrent sessions.
+// The limit applies only to the local transaction, never external provider IO.
+let activeCheckouts = 0;
+const queue = [];
+function admitCheckout() {
+    if (activeCheckouts < 12) {
+        activeCheckouts++;
+        return Promise.resolve();
+    }
+    if (queue.length >= 1024) throw new AppError("Checkout busy. Please retry shortly.", 503);
+    return new Promise(resolve => queue.push(resolve));
+}
+function releaseCheckout() {
+    if (queue.length) queue.shift()();
+    else activeCheckouts--;
+}
+
 const createOrder = asyncHandler(async (req, res) => {
     // Resolve verified store context: customer token store binds strictly; guest uses request store
-    const rawStoreId = (req.user && req.user.role !== "admin")
-        ? (req.user.storeId || req.store?.id || "handloomer")
-        : (req.store?.id || "handloomer");
-    const verifiedStoreId = toCanonicalStoreId(rawStoreId, "handloomer");
+    const verifiedStoreId = requestStoreId(req);
 
     // Validate the entire payload with Zod FIRST — object shape, required
     // contact/address fields, formats and quantity bounds.
@@ -188,23 +195,13 @@ const createOrder = asyncHandler(async (req, res) => {
     }
 
     const { shippingAddress, paymentMethod, couponCode, checkoutKey, checkoutRecoverySecret } = parsed.data;
-    console.log("[createOrder] Received paymentMethod:", paymentMethod);
+    res.set("Cache-Control", "private, no-store");
+    if (!req.user && !checkoutRecoverySecret) throw new AppError("Guest recovery secret required", 400);
 
     // Gateway readiness is validated BEFORE any reservation is committed, so a
     // misconfigured gateway can never strand orders holding stock.
     if (paymentMethod !== "cod" && !razorpayInstance) {
         throw new AppError("Payment gateway is not configured. Please use Cash on Delivery or contact the store.", 503);
-    }
-
-    // Backend-owned delivery & COD serviceability check before commitment
-    const pinCheck = await shiprocket.checkPincodeServiceability(shippingAddress.pincode, {
-        weight: 0.5,
-    });
-    if (pinCheck.serviceable === false) {
-        throw new AppError(`Delivery is currently not available for PIN code ${shippingAddress.pincode}.`, 400);
-    }
-    if (paymentMethod === "cod" && pinCheck.codAvailable === false) {
-        throw new AppError(`Cash on Delivery is not available for PIN code ${shippingAddress.pincode}. Please select an online payment method.`, 400);
     }
 
     // Canonical payload used for idempotent-retry comparison. The recovery
@@ -224,8 +221,15 @@ const createOrder = asyncHandler(async (req, res) => {
 
     // ---- Retry idempotency: same checkoutKey = same attempt --------------
     if (checkoutKey) {
-        const existing = await Order.findOne({ checkoutKey, storeId: verifiedStoreId });
+        const existing = await Order.findOne({ checkoutKey });
         if (existing) {
+            const sameOwner = req.user
+                ? !existing.isGuest && !!existing.user && String(existing.user) === String(req.user._id)
+                : existing.isGuest === true && !existing.user && !!existing.payment?.checkoutTokenHash &&
+                  safeCompare(hashToken(checkoutRecoverySecret), existing.payment.checkoutTokenHash);
+            if (existing.storeId !== verifiedStoreId || !sameOwner) {
+                return res.status(409).json({ success: false, code: "CHECKOUT_OWNER_CHANGED", message: "Checkout session changed. Review your cart." });
+            }
             if (existing.checkoutPayloadHash !== payloadHash) {
                 // A genuine conflicting reuse of the key — the client must start a
                 // fresh attempt. Structured code so the frontend only regenerates
@@ -282,6 +286,18 @@ const createOrder = asyncHandler(async (req, res) => {
         }
     }
 
+    // Backend-owned delivery & COD serviceability check before commitment
+    const pinCheck = await shiprocket.checkPincodeServiceability(shippingAddress.pincode, {
+        storeId: verifiedStoreId,
+        weight: 0.5,
+    });
+    if (pinCheck.serviceable === false) {
+        throw new AppError(`Delivery is currently not available for PIN code ${shippingAddress.pincode}.`, 400);
+    }
+    if (paymentMethod === "cod" && pinCheck.codAvailable === false) {
+        throw new AppError(`Cash on Delivery is not available for PIN code ${shippingAddress.pincode}. Please select an online payment method.`, 400);
+    }
+
     // Aggregate repeated product ids BEFORE stock validation so split lines of
     // the same product cannot bypass the per-product quantity/stock bounds.
     const qtyByProduct = new Map();
@@ -299,7 +315,8 @@ const createOrder = asyncHandler(async (req, res) => {
     const productIds = [...qtyByProduct.keys()];
 
     // Fetch products from DB — source of truth for price/name/sku (never trust client prices)
-    const dbProducts = await Product.find({ _id: { $in: productIds } });
+    const dbProducts = await Product.find({ _id: { $in: productIds } })
+        .select("price stock name slug mainImage image galleryImages.url sku").lean();
     const priceMap = new Map(dbProducts.map((p) => [p._id.toString(), p]));
     for (const pid of productIds) {
         if (!priceMap.has(pid)) {
@@ -322,14 +339,16 @@ const createOrder = asyncHandler(async (req, res) => {
 
     await ensureCheckoutCollections();
 
-    const session = await mongoose.startSession();
-    session.startTransaction();
+    await admitCheckout();
+    let session;
 
     let order;
     let orderUserId;
     let checkoutToken;
 
     try {
+        session = await mongoose.startSession();
+        session.startTransaction();
         const bulkResult = await Product.bulkWrite(bulkOptions, { session });
         if (bulkResult.modifiedCount !== productIds.length) {
             throw new AppError("One or more items in your cart are out of stock. Please review your cart.", 400);
@@ -421,8 +440,9 @@ const createOrder = asyncHandler(async (req, res) => {
             storeId: verifiedStoreId,
             user: isGuest ? null : orderUserId,
             isGuest: isGuest,
-            checkoutKey: checkoutKey || undefined,
+            checkoutKey,
             checkoutPayloadHash: payloadHash,
+            notificationEmail: isGuest ? shippingAddress.email : req.user.email,
             items: productIds.map((pid) => {
                 const dbProduct = priceMap.get(pid);
                 const extra = extraByProduct.get(pid) || {};
@@ -480,6 +500,12 @@ const createOrder = asyncHandler(async (req, res) => {
         }
 
         // Order save is PART of the transaction now (collections are pre-ensured).
+        // Schedule in the same transaction as the order and notification
+        // jobs. A restart between commit and the immediate kick is safe.
+        if (cod || totalPaise === 0) {
+            order.fulfillment.stage = "ready";
+            order.fulfillment.nextAttemptAt = new Date();
+        }
         await order.save({ session });
 
         // COD or zero-payable: enqueue confirmation & admin emails inside session
@@ -497,11 +523,15 @@ const createOrder = asyncHandler(async (req, res) => {
         }
 
         await session.commitTransaction();
-        session.endSession();
     } catch (error) {
-        await session.abortTransaction();
-        session.endSession();
+        if (session?.inTransaction()) await session.abortTransaction();
+        if ((error.code === 11000 && error.keyPattern?.checkoutKey) || error.hasErrorLabel?.("TransientTransactionError")) {
+            return res.status(409).json({success:false, code:"CHECKOUT_IN_PROGRESS", message:"Checkout pending. Retry with the same attempt."});
+        }
         throw error;
+    } finally {
+        releaseCheckout();
+        await session?.endSession();
     }
 
     // ---- Post-commit ----
@@ -534,14 +564,14 @@ const createOrder = asyncHandler(async (req, res) => {
     // worker/outbox own the rest), then respond — the FRONTEND must treat this
     // as a completed paid order and NOT try to open Razorpay (see response).
     if (order.payment.status === "paid") {
-        await scheduleFulfillment(order._id);
+        triggerImmediateEmailSweep();
         fulfillPaidOrder(order);
         return res.status(201).json({ success: true, order: buildCheckoutOrderResponse(order, checkoutToken) });
     }
 
     // COD Flow: schedule the durable pipeline + emails, then kick a low-latency
     // run. Neither blocks the response and both survive a crash via the worker.
-    await scheduleFulfillment(order._id);
+    triggerImmediateEmailSweep();
     fulfillPaidOrder(order);
 
     res.status(201).json({
@@ -669,19 +699,18 @@ async function resolveOwnedOrder(orderIdRaw, req, order = null) {
     const found = order || (await Order.findOne({ orderId: String(orderIdRaw).trim().toUpperCase() }));
     if (!found) throw new AppError("Order not found", 404);
 
-    // Cross-store isolation: non-admins cannot act on orders from another store
-    const requestStoreId = req.store?.id;
-    if (requestStoreId && req.user?.role !== "admin" && found.storeId && found.storeId !== requestStoreId) {
+    // Cross-store isolation: customers cannot act on orders from another store
+    const activeStore = requestStoreId(req);
+    if (found.storeId !== activeStore) {
         throw new AppError("Forbidden: this order belongs to another store.", 403);
     }
 
-    if (req.user) {
-        if (req.user.role !== "admin" && found.storeId && req.user.storeId && found.storeId !== req.user.storeId) {
-            throw new AppError("Forbidden: cross-store order access denied.", 403);
-        }
-        if (String(req.user._id) === String(found.user)) return found;
+    if (found.user || req.user) {
+        if (req.user && found.user && !found.isGuest && req.user.storeId === activeStore &&
+            String(req.user._id) === String(found.user)) return found;
+        throw new AppError("Order does not belong to this session.", 403);
     }
-
+    if (found.isGuest !== true) throw new AppError("Order ownership unavailable.", 403);
     const token = req.body && req.body.checkoutToken;
     if (
         isPlainString(token) &&
@@ -708,127 +737,29 @@ async function releaseOrderResources(order, { reason = "order-failed" } = {}) {
     return !!(res && res.released);
 }
 
-/**
- * Refund lifecycle — a CLAIMED + RECONCILED workflow (spec §9).
- *   1. claimRefundIntent  → atomic DB claim of the still-refundable captured
- *      amount + a lease, persisted BEFORE any external call.
- *   2. razorpay.payments.refund  → the single external initiation.
- *   3. recordRefundInitiation → persist gateway id + pending/processed/failed.
- *   4. finalizeRefundState → advance totals ONLY from a gateway-VERIFIED state,
- *      at most once (refund.finalized).
- * A provider ERROR is never treated as proof that no refund happened, and an
- * uncertain initiation is left durably `requested` for reconciliation rather
- * than blindly re-issued.
- */
-const REFUNDABLE_STATUSES = ["requested", "pending", "processed"];
-
-async function refundPaidOrder(order, reason = "Refund issued by store") {
-    if (order.payment.status !== "paid" || !order.payment.razorpayPaymentId) {
-        throw new AppError("Only a successfully paid order can be refunded.", 400);
-    }
-    if (!razorpayInstance) {
-        throw new AppError("Payment gateway is not configured.", 500);
-    }
-
-    // Already-refunded / refund-in-flight: reconcile from the gateway first.
-    if (order.refund?.razorpayRefundId && REFUNDABLE_STATUSES.includes(order.refund.status)) {
-        await reconcileRefund(order);
-        const s = order.refund?.status;
-        if (s === "processed") throw new AppError("This order has already been refunded.", 400);
-        if (s === "pending" || s === "requested") throw new AppError("A refund is already in progress for this order.", 400);
-    }
-
-    // ATOMIC intent claim BEFORE the external call (serializes concurrent
-    // admin/cancel/reconcile actions; a live lease is not double-issued).
-    const claim = await claimRefundIntent(order._id, {});
-    if (!claim) {
-        throw new AppError("No refundable captured amount remains (or a refund is already in flight).", 400);
-    }
-    const { refundablePaise } = claim;
-    const leaseOwner = claim.order.refund.leaseOwner;
-
-    let refund;
-    try {
-        refund = await razorpayInstance.payments.refund(order.payment.razorpayPaymentId, { amount: refundablePaise });
-    } catch (err) {
-        // Initiation UNCERTAIN: keep the durable `requested` intent so the
-        // reconciliation sweeper can recover an orphan refund; never re-issue.
-        console.error(`[Refund] Initiation uncertain for ${order.orderId}:`, err.message);
-        throw new AppError("Refund initiation is being confirmed. Do not repeat this action — it will reconcile automatically.", 502);
-    }
-
-    const gw = refundOutcome(refund); // processed | pending | failed | unknown
-    await recordRefundInitiation(order._id, {
-        refundId: refund.id,
-        gatewayStatus: gw,
-        amountPaise: refund.amount || refundablePaise,
-        leaseOwner,
-    });
-    if (gw === "processed") {
-        await finalizeRefundState(order._id, { providerStatus: "processed", leaseOwner });
-    }
-
-    const fresh = await Order.findById(order._id);
-    if (fresh) { order.refund = fresh.refund; order.payment = fresh.payment; }
-    console.log(`[Refund] Order ${order.orderId} refund ${refund.id} → ${gw}`);
-    return refund;
-}
-
-/** Pull the authoritative state of a stored in-flight refund and finalize once. */
-async function reconcileRefund(order) {
-    if (!razorpayInstance || !order.refund?.razorpayRefundId) return;
-    if (order.refund.finalized) return;
-    try {
-        const fresh = await razorpayInstance.refunds.fetch(order.refund.razorpayRefundId);
-        const gw = refundOutcome(fresh);
-        if (gw === "processed" || gw === "failed") {
-            await finalizeRefundState(order._id, {
-                providerStatus: gw,
-                leaseOwner: order.refund.leaseOwner || undefined,
-            });
-            const reloaded = await Order.findById(order._id);
-            if (reloaded) { order.refund = reloaded.refund; order.payment = reloaded.payment; }
-        }
-    } catch (err) {
-        console.error(`[Refund] Reconcile fetch failed for ${order.orderId}:`, err.message);
-    }
-}
-
-/**
- * Recover a refund the gateway created but we lost locally (uncertain
- * initiation). Reads the payment's refunds via the PROVIDER ADAPTER (items[]
- * shape) and adopts the newest unknown one — an error/absence is NEVER assumed.
- */
-async function adoptOrphanRefund(order) {
-    const res = await findPaymentRefunds(razorpayInstance, order.payment.razorpayPaymentId);
-    if (res.outcome !== REFUND_LIST_OUTCOME.FOUND) return null; // NONE or UNKNOWN
-    const known = order.refund?.razorpayRefundId;
-    const orphan = res.refunds
-        .filter((r) => r.id !== known && ["processed", "pending", "written_out"].includes(r.status))
-        .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))[0];
-    if (!orphan) return null;
-    await adoptGatewayRefund(order._id, {
-        refundId: orphan.id,
-        amountPaise: orphan.amount,
-        gatewayStatus: refundOutcome(orphan),
-        createdAt: orphan.created_at,
-    });
-    const fresh = await Order.findById(order._id);
-    if (fresh) { order.refund = fresh.refund; order.payment = fresh.payment; }
-    return fresh?.refund || null;
-}
-
 // ---------------------------------------------------------------------------
 // Shared fulfillment trigger. Emails are ENQUEUED durably by the payment
 // transition (outbox) and the Shiprocket pipeline is a durable staged worker
 // claim, so this only kicks a low-latency run. Nothing depends on SMTP or the
 // browser inline; the sweeper guarantees completion.
 // ---------------------------------------------------------------------------
-async function fulfillPaidOrder(order) {
-    const id = order && order._id ? order._id : order;
-    runFulfillmentForOrder(id).catch((err) =>
-        console.error(`[Fulfillment] kick failed for ${id}:`, err.message)
-    );
+// Keep immediate fulfillment bounded. The durable job is already scheduled
+// before this fast path runs, so overflow and process restarts use the sweeper.
+const ready = new Set();
+let active = 0;
+function pumpFulfillment() {
+    while (active < 4 && ready.size) {
+        const id = ready.values().next().value;
+        ready.delete(id);
+        active++;
+        runFulfillmentForOrder(id)
+            .catch(err => console.error(`[Fulfillment] kick failed for ${id}:`, err.message))
+            .finally(() => { active--; pumpFulfillment(); });
+    }
+}
+function fulfillPaidOrder(order) {
+    if (ready.size < 2048) ready.add(String(order?._id || order));
+    pumpFulfillment();
 }
 
 // ---------------------------------------------------------------------------
@@ -974,6 +905,32 @@ const verifyPayment = asyncHandler(async (req, res) => {
         throw new AppError("COD orders do not require payment verification.", 400);
     }
 
+    const hasTriple = [razorpay_order_id, razorpay_payment_id, razorpay_signature].some(v => v !== undefined);
+    if (hasTriple && (!order.payment.razorpayOrderId ||
+        (order.payment.razorpayPaymentId && order.payment.razorpayPaymentId !== razorpay_payment_id))) {
+        throw new AppError("Payment reference mismatch", 400);
+    }
+    if (hasTriple) {
+        if (![razorpay_order_id, razorpay_payment_id, razorpay_signature].every(isPlainString)) {
+            throw new AppError("Invalid payment verification payload", 400);
+        }
+        if (order.payment.razorpayOrderId !== razorpay_order_id) {
+            console.warn(`[Verify] Order-mismatch attempt on ${order.orderId} from ${req.ip}`);
+            throw new AppError("Payment verification failed: order mismatch", 400);
+        }
+        if (!process.env.RAZORPAY_KEY_SECRET) {
+            throw new AppError("Payment gateway is not configured.", 500);
+        }
+        const generatedSignature = crypto
+            .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+            .update(razorpay_order_id + "|" + razorpay_payment_id)
+            .digest("hex");
+        if (!safeCompare(generatedSignature, razorpay_signature)) {
+            console.warn(`[Verify] Invalid signature attempt on ${order.orderId} from ${req.ip}`);
+            throw new AppError("Payment verification failed", 400);
+        }
+    }
+
     // 2. Terminal state / idempotent fast path.
     if (order.payment.status === "paid") {
         if (order.fulfillmentHold?.active) {
@@ -1005,32 +962,11 @@ const verifyPayment = asyncHandler(async (req, res) => {
         });
     }
 
-    const hasTriple = razorpay_order_id || razorpay_payment_id || razorpay_signature;
 
     // 3. IF THE ORDER ALREADY HAS A RAZORPAY ORDER ID (or a verification triple):
     // Reconcile with Razorpay FIRST before concluding expiry or failure!
     // A payment captured before local expiry must be confirmed (or held if stock was released).
     if (order.payment.razorpayOrderId) {
-        if (hasTriple) {
-            if (![razorpay_order_id, razorpay_payment_id, razorpay_signature].every(isPlainString)) {
-                throw new AppError("Invalid payment verification payload", 400);
-            }
-            if (order.payment.razorpayOrderId !== razorpay_order_id) {
-                console.warn(`[Verify] Order-mismatch attempt on ${order.orderId} from ${req.ip}`);
-                throw new AppError("Payment verification failed: order mismatch", 400);
-            }
-            if (!process.env.RAZORPAY_KEY_SECRET) {
-                throw new AppError("Payment gateway is not configured.", 500);
-            }
-            const generatedSignature = crypto
-                .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-                .update(razorpay_order_id + "|" + razorpay_payment_id)
-                .digest("hex");
-            if (!safeCompare(generatedSignature, razorpay_signature)) {
-                console.warn(`[Verify] Invalid signature attempt on ${order.orderId} from ${req.ip}`);
-                throw new AppError("Payment verification failed", 400);
-            }
-        }
 
         const rec = await reconcileOrderPayments(razorpayInstance, order.payment.razorpayOrderId, {
             expectedAmountPaise: toPaise(order.pricing.total),
@@ -1440,16 +1376,29 @@ async function processWebhookEventDoc(doc) {
         if (["paid", "refunded"].includes(order.payment.status)) { await mark("processed"); return; }
 
         const expectedPaise = toPaise(order.pricing?.total || 0);
-        if (typeof entity.amount === "number" && entity.amount !== expectedPaise) {
-            await mark("manual_review", { lastError: `amount_mismatch:${entity.amount}!=${expectedPaise}` }); return;
+        if (!isValidStoreId(order.storeId) || order.payment.method === "cod" || expectedPaise <= 0) {
+            await mark("manual_review", { lastError: "invalid_order_context" }); return;
         }
-        if (entity.currency && entity.currency !== "INR") {
-            await mark("manual_review", { lastError: `currency_mismatch:${entity.currency}` }); return;
+        let payment = event.payload?.payment?.entity;
+        if (!payment) {
+            // An order.paid payload may contain only an order. Never use its ID as a payment ID.
+            const rec = await reconcileOrderPayments(razorpayInstance, rzpOrderId, {
+                expectedAmountPaise: expectedPaise, expectedCurrency: "INR",
+            });
+            if (rec.outcome !== RZP_OUTCOME.CAPTURED_VALID) {
+                await mark("unmatched", { lastError: "capture_unconfirmed", nextAttemptAt: new Date(Date.now() + 30000) }); return;
+            }
+            payment = rec.payment;
+        }
+        if (!isPlainString(payment.id) || payment.order_id !== rzpOrderId ||
+            payment.status !== "captured" || payment.amount !== expectedPaise || payment.currency !== "INR" ||
+            (event.payload?.order?.entity && event.payload.order.entity.id !== rzpOrderId)) {
+            await mark("manual_review", { lastError: "capture_details_mismatch" }); return;
         }
         // SHARED transition — same atomic conditional claim as browser + sweeper.
         const claimed = await confirmPaymentCaptured(order._id, {
-            paymentId: entity.id || undefined,
-            amountPaise: typeof entity.amount === "number" ? entity.amount : expectedPaise,
+            paymentId: payment.id,
+            amountPaise: expectedPaise,
             source: "webhook",
         });
         if (claimed) {
@@ -1547,7 +1496,35 @@ export function isSafeUndatedSpecialTransition(currentDeliveryStatus, incomingMa
  * courier reports a genuinely newer stage. Never downgrades; never touches
  * cancelled/returned orders; no-op when nothing changed.
  */
-export async function syncOrderFromShipment(orderDoc, trackingPayload) {
+// Re-read under a transaction so a concurrent cancellation, reassignment or newer
+// scan cannot be overwritten. Email and delivery changes commit together.
+export async function commitTracking(order, raw, webhook = false) {
+    return withTransaction(async session => {
+        const fresh = await Order.findOne({ _id: order._id, storeId: order.storeId }).session(session);
+        requireMatch(fresh && fresh.orderId === order.orderId);
+        const n = verifiedTracking(fresh, raw, webhook);
+        if (blockedShipment(fresh)) return null;
+        const last = fresh.delivery?.lastEventAt?.getTime();
+        const at = parseShiprocketDate(n.eventTime)?.getTime();
+        const state = fresh.delivery?.status;
+        if (last && at && at < last) return null;
+        if (fresh.status === "delivered" && n.mappedStatus !== "delivered") return null;
+        if (state?.startsWith("rto_") && !n.mappedStatus?.startsWith("rto_")) return null;
+        if (["lost","damaged","cancelled"].includes(state) && n.mappedStatus !== state && (!at || at <= (last || 0))) return null;
+        if (STATUS_RANK[n.mappedStatus] < STATUS_RANK[fresh.status]) return null;
+        await syncOrderFromShipment(fresh, n, session);
+        return n;
+    });
+}
+
+function blockedShipment(order) {
+    return ["cancelled","returned"].includes(order.status) || order.fulfillmentHold?.active ||
+        order.fulfillment?.stage === "manual_review" ||
+        ["requested","completed"].includes(order.cancellation?.status) ||
+        (order.payment?.method !== "cod" && order.payment?.status !== "paid");
+}
+
+export async function syncOrderFromShipment(orderDoc, trackingPayload, session = null) {
     try {
         if (!trackingPayload || ["cancelled", "returned"].includes(orderDoc.status) || ["requested", "completed"].includes(orderDoc.cancellation?.status)) return;
         // Normalize exactly once: raw -> canonical, canonical -> reuse.
@@ -1619,14 +1596,12 @@ export async function syncOrderFromShipment(orderDoc, trackingPayload) {
         // Gap Fix: Even if tracking status is unchanged, check if a missing dispatch marker needs repair!
         // Authoritative tracking evidence (or current order status) indicates dispatch:
         if (effectiveRank >= STATUS_RANK.shipped && orderDoc.reservation?.state === "held") {
-            await markDispatched(orderDoc._id).catch((err) =>
-                console.error(`[Sync] markDispatched repair failed for ${orderDoc.orderId}:`, err.message)
-            );
+            // The document save below records the dispatch in the same transaction.
             orderDoc.reservation.state = "return_pending";
         }
 
         // Same-status refresh: persist newer metadata, skip transition side-effects.
-        if (orderDoc.shiprocket.status === srStatus) {
+        if (orderDoc.shiprocket.status === srStatus && newRank <= curRank) {
             // Metadata refresh is independent of chronology: persist ETD/URL/AWB
             // always; advance lastEventAt only when event time is newer.
             const prevEvent = orderDoc.delivery?.lastEventAt ? new Date(orderDoc.delivery.lastEventAt).getTime() : 0;
@@ -1659,7 +1634,7 @@ export async function syncOrderFromShipment(orderDoc, trackingPayload) {
 
         if (mapped && newRank > curRank) {
             // Check fresh database state conditionally so out-of-order responses never regress newer state or overwrite cancellation
-            const fresh = await Order.findById(orderDoc._id).select("status cancellation reservation").lean();
+            const fresh = session ? orderDoc : await Order.findById(orderDoc._id).select("status cancellation reservation").lean();
             if (!fresh || ["cancelled", "returned"].includes(fresh.status) || ["requested", "completed"].includes(fresh.cancellation?.status)) {
                 return;
             }
@@ -1670,6 +1645,7 @@ export async function syncOrderFromShipment(orderDoc, trackingPayload) {
             }
 
             orderDoc.status = mapped;
+            orderDoc.delivery.status = mapped;
             if (newRank >= STATUS_RANK.shipped && orderDoc.reservation?.state === "held") {
                 orderDoc.reservation.state = "return_pending";
             }
@@ -1691,14 +1667,13 @@ export async function syncOrderFromShipment(orderDoc, trackingPayload) {
 
             // Durably enqueue the status email via the outbox — fire-and-forget
             // SMTP here used to silently drop customer notifications on failure.
-            await enqueueShippingEmail(orderDoc._id, mapped).catch((err) =>
-                console.error(`[Sync] Status email enqueue failed for ${orderDoc.orderId}:`, err)
-            );
+            await enqueueShippingEmail(orderDoc._id, mapped, { session });
             console.log(`[Sync] Order ${orderDoc.orderId} advanced to '${mapped}' (courier: ${srStatus})`);
         } else {
             await orderDoc.save();
         }
     } catch (err) {
+        if (session) throw err;
         // Sync is best-effort — never break the tracking response over it
         console.error(`[Sync] Status sync failed for ${orderDoc.orderId}:`, err.message);
     }
@@ -1735,15 +1710,22 @@ function evaluateResumeEligibility(order) {
     return { canResumePayment: true, cannotResumeReason: null };
 }
 
+function customerLifecycleFields(o) {
+    // Keep the public summaries, not worker leases, failure logs or payment internals.
+    if (o.refund) delete o.refund;
+    if (o.cancellation) o.cancellation = { status: o.cancellation.status, courierOutcome: o.cancellation.courierOutcome };
+    if (o.reservation) o.reservation = { state: o.reservation.state };
+    if (o.fulfillment) o.fulfillment = { stage: o.fulfillment.stage };
+    if (o.payment) delete o.payment.razorpayRefundId;
+    return o;
+}
+
 const getUserOrders = asyncHandler(async (req, res) => {
     const page = Math.max(parseInt(req.query.page) || 1, 1);
     const limit = Math.min(Math.max(parseInt(req.query.limit) || 10, 1), 50);
     const skip = (page - 1) * limit;
 
-    const rawStoreId = (req.user && req.user.role !== "admin")
-        ? (req.user.storeId || req.store?.id || "handloomer")
-        : (req.store?.id || req.user?.storeId || "handloomer");
-    const verifiedStoreId = toCanonicalStoreId(rawStoreId, "handloomer");
+    const verifiedStoreId = requestStoreId(req);
 
     // Strict customer order ownership: authenticated customer can only view orders owned by their user ID
     const orderFilter = {
@@ -1751,15 +1733,18 @@ const getUserOrders = asyncHandler(async (req, res) => {
         user: req.user._id,
     };
 
-    const [orders, total] = await Promise.all([
-        Order.find(orderFilter)
-            .sort({ createdAt: -1 })
-            .skip(skip)
-            .limit(limit)
-            .select("-__v -payment.checkoutTokenHash -payment.razorpaySignature"),
-        Order.countDocuments(orderFilter),
-    ]);
+    const orders = await Order.find(orderFilter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .select("-__v -notificationEmail -checkoutPayloadHash -checkoutKey -payment.checkoutTokenHash -payment.razorpaySignature");
 
+    // A partial page has an exact total unless it is an empty page beyond page 1.
+    const total = orders.length < limit && (skip === 0 || orders.length > 0)
+        ? skip + orders.length
+        : await Order.countDocuments(orderFilter);
+
+    res.set?.("Cache-Control", "private, no-store");
     const enrichedOrders = orders.map((order) => {
         const o = order.toObject ? order.toObject() : { ...order };
     if (Array.isArray(o.items)) {
@@ -1780,7 +1765,7 @@ const getUserOrders = asyncHandler(async (req, res) => {
         const resumeInfo = evaluateResumeEligibility(o);
         o.canResumePayment = resumeInfo.canResumePayment;
         o.cannotResumeReason = resumeInfo.cannotResumeReason;
-        return o;
+        return customerLifecycleFields(o);
     });
 
     res.status(200).json({
@@ -1792,19 +1777,17 @@ const getUserOrders = asyncHandler(async (req, res) => {
 
 /** GET /api/order/:id — single order details (own order only, or admin) */
 const getOrderById = asyncHandler(async (req, res) => {
-    const rawStoreId = (req.user && req.user.role !== "admin")
-        ? (req.user.storeId || req.store?.id || "handloomer")
-        : (req.store?.id || req.user?.storeId || "handloomer");
-    const verifiedStoreId = toCanonicalStoreId(rawStoreId, "handloomer");
+    const verifiedStoreId = requestStoreId(req);
+    if (!mongoose.isObjectIdOrHexString(req.params.id)) throw new AppError("Order not found", 404);
 
     const query = {
         _id: req.params.id,
-        ...(req.user.role === "admin" ? {} : { user: req.user._id, storeId: verifiedStoreId }),
+        user: req.user._id, storeId: verifiedStoreId,
     };
 
     const order = await Order.findOne(query)
         .populate("items.productId", "name mainImage")
-        .select("-payment.checkoutTokenHash -payment.razorpaySignature");
+        .select("-notificationEmail -checkoutPayloadHash -checkoutKey -payment.checkoutTokenHash -payment.razorpaySignature");
 
     if (!order) throw new AppError("Order not found", 404);
 
@@ -1828,7 +1811,8 @@ const getOrderById = asyncHandler(async (req, res) => {
     o.canResumePayment = resumeInfo.canResumePayment;
     o.cannotResumeReason = resumeInfo.cannotResumeReason;
 
-    res.status(200).json({ success: true, order: o });
+    res.set("Cache-Control", "private, no-store");
+    res.status(200).json({ success: true, order: customerLifecycleFields(o) });
 });
 
 /**
@@ -1846,15 +1830,12 @@ const cancelUserOrder = asyncHandler(async (req, res) => {
         throw new AppError("Order not found", 404);
     }
 
-    const rawStoreId = (req.user && req.user.role !== "admin")
-        ? (req.user.storeId || req.store?.id || "handloomer")
-        : (req.store?.id || req.user?.storeId || "handloomer");
-    const verifiedStoreId = toCanonicalStoreId(rawStoreId, "handloomer");
+    const verifiedStoreId = requestStoreId(req);
 
     // Resolve order with strict user ownership and store isolation
     const query = {
         _id: req.params.id,
-        ...(req.user.role === "admin" ? {} : { user: req.user._id, storeId: verifiedStoreId }),
+        user: req.user._id, storeId: verifiedStoreId,
     };
     const order = await Order.findOne(query);
     if (!order) {
@@ -1862,13 +1843,17 @@ const cancelUserOrder = asyncHandler(async (req, res) => {
     }
 
     const result = await processOrderCancellation(order._id, {
-        reason: fullReason,
+        storeId: verifiedStoreId, reason: fullReason,
         cancelledBy: "customer",
         actorId: req.user._id,
     });
 
     const eligibility = evaluateCancellationEligibility(result.order, { isCustomer: true });
     const orderSummary = result.order.toObject ? result.order.toObject() : { ...result.order };
+    for (const key of ["checkoutKey","checkoutPayloadHash","notificationEmail","refund","fulfillment","gatewayInit"])
+        delete orderSummary[key];
+    orderSummary.payment = { method: result.order.payment?.method, status: result.order.payment?.status };
+    res.set("Cache-Control", "private, no-store");
     orderSummary.canCancel = eligibility.canCancel;
     orderSummary.cannotCancelReason = eligibility.cannotCancelReason;
     orderSummary.cancellationSummary = buildCustomerCancellationSummary(result.order);
@@ -1882,172 +1867,87 @@ const cancelUserOrder = asyncHandler(async (req, res) => {
         courierOutcome: result.courierOutcome,
         refund: orderSummary.refundSummary,
         message: result.message,
-        order: orderSummary,
+        order: customerLifecycleFields(orderSummary),
     });
 });
 
-/** GET /api/order/:id/track — live tracking (owner or admin) */
-const trackOrder = asyncHandler(async (req, res) => {
-    const rawStoreId = (req.user && req.user.role !== "admin")
-        ? (req.user.storeId || req.store?.id || "handloomer")
-        : (req.store?.id || req.user?.storeId || "handloomer");
-    const verifiedStoreId = toCanonicalStoreId(rawStoreId, "handloomer");
-
-    const query = {
-        _id: req.params.id,
-        ...(req.user.role === "admin" ? {} : { user: req.user._id, storeId: verifiedStoreId }),
-    };
-    const order = await Order.findOne(query);
-    if (!order) throw new AppError("Order not found", 404);
-
-    // Single normalization layer with short cache + stored-status fallback, so a
-    // slow courier API can never block this response (spec §8).
-    const tracking = await resolveTracking(
-        `awb:${order.shiprocket.awbCode || order.shiprocket.orderId || order._id}`,
-        () =>
-            order.shiprocket.awbCode
-                ? shiprocket.trackByAWB(order.shiprocket.awbCode)
-                : shiprocket.trackByShiprocketOrderId(order.shiprocket.orderId),
-        order.shiprocket.status ? { current_status: order.shiprocket.status } : null
-    );
-
-    if (tracking) await syncOrderFromShipment(order, tracking);
-
-    res.status(200).json({
-        success: true,
-        order: {
-            orderId: order.orderId,
-            status: order.status,
-            shiprocket: order.shiprocket,
-            timeline: order.timeline,
-        },
-        tracking,
-    });
-});
-
-/** POST /api/order/track-public — public tracking (AWB, or Order ID + email) */
-const trackOrderPublic = asyncHandler(async (req, res) => {
-    const { orderId, email, awb } = req.body;
-
-    // Case 1: Direct AWB tracking — shipping status only, no PII.
-    if (awb && typeof awb === "string" && awb.trim()) {
-        const cleanAwb = awb.trim();
-        if (cleanAwb.length > 40 || !/^[\w-]+$/.test(cleanAwb)) {
-            throw new AppError("Invalid tracking number.", 400);
-        }
-        // Resolve the order doc first so its stored courier status can serve as
-        // a last-known fallback if the external lookup fails or times out.
-        const matchedDoc = await Order.findOne({ "shiprocket.awbCode": cleanAwb });
-        const fallbackRaw = matchedDoc?.shiprocket?.status
-            ? { current_status: matchedDoc.shiprocket.status }
-            : null;
-        let trackingError = null;
-        const tracking = await resolveTracking(
-            `awb:${cleanAwb}`,
-            () => shiprocket.trackByAWB(cleanAwb),
-            fallbackRaw
-        );
-        trackingError = tracking?.currentStatus ? null : "Live tracking unavailable — showing last known status";
-        // Case 1 still needs the deferred sync below
-        if (matchedDoc && tracking) await syncOrderFromShipment(matchedDoc, tracking);
-
-        if (!tracking && !matchedDoc) {
-            throw new AppError("No shipment found for the provided AWB / Tracking number.", 404);
-        }
-
-        return res.status(200).json({
-            success: true,
-            trackType: "awb",
-            awb: cleanAwb,
-            order: matchedDoc ? {
-                orderId: matchedDoc.orderId,
-                status: matchedDoc.status,
-                shiprocket: {
-                    courierName: matchedDoc.shiprocket?.courierName,
-                    awbCode: matchedDoc.shiprocket?.awbCode,
-                    trackingUrl: matchedDoc.shiprocket?.trackingUrl || (matchedDoc.shiprocket?.awbCode ? `https://shiprocket.co/tracking/${matchedDoc.shiprocket.awbCode}` : null),
-                    status: matchedDoc.shiprocket?.status,
-                },
-                timeline: matchedDoc.timeline,
-                createdAt: matchedDoc.createdAt,
-            } : null,
-            tracking: sanitizeTrackingForPublic(tracking),
-            trackingError,
+// Tracking is resolved only after the store and caller have matched a local order.
+// The cache contains verified scans only. Stored status is display-only, never a scan.
+async function trackingResponse(query, mode) {
+    let order = await Order.findOne(query);
+    if (!order) throw new AppError("No matching shipment or order found.", 404);
+    const sr = order.shiprocket || {};
+    let scan = null;
+    const hasRef = validAwb(sr.awbCode) || sr.orderId;
+    if (hasRef && !blockedShipment(order)) {
+        const key = JSON.stringify([order.storeId, order._id, sr.awbCode, sr.orderId, sr.shipmentId,
+            order.status, order.delivery?.lastEventAt, order.delivery?.status]);
+        const normalized = await resolveTracking(key, async () => {
+            const raw = validAwb(sr.awbCode) ? await shiprocket.trackByAWB(sr.awbCode)
+                : await shiprocket.trackByShiprocketOrderId(sr.orderId);
+            return verifiedTracking(order, raw);
         });
-    }
-
-    // Case 2: Order ID + Email. Normalized LITERAL equality (order ids are
-    // generated uppercase; emails are stored lowercased). The legacy
-    // {$eq: v, $options: "i"} form is invalid Mongo and never case-insensitive.
-    if (!orderId || typeof orderId !== "string") {
-        throw new AppError("Please provide an Order ID or AWB Tracking Number.", 400);
-    }
-    if (!email || typeof email !== "string" || !email.trim()) {
-        throw new AppError("Please provide the email address used on this order.", 400);
-    }
-
-    const cleanOrderId = orderId.trim().toUpperCase().slice(0, 40);
-    const cleanEmail = email.trim().toLowerCase().slice(0, 200);
-
-    const storeQuery = req.store?.id ? { storeId: req.store.id } : {};
-    const order = await Order.findOne({
-        ...storeQuery,
-        $or: [{ orderId: cleanOrderId }, { "shiprocket.awbCode": cleanOrderId }],
-        "shippingAddress.email": cleanEmail,
-    }).lean();
-
-    if (!order) {
-        throw new AppError("No order found matching this Order ID and Email.", 404);
-    }
-
-    const trackKey = `awb:${order.shiprocket?.awbCode || order.shiprocket?.orderId || order._id}`;
-    const trackFallback = order.shiprocket?.status ? { current_status: order.shiprocket.status } : null;
-    let tracking = null;
-    if (order.shiprocket?.awbCode || order.shiprocket?.orderId) {
-        tracking = await resolveTracking(
-            trackKey,
-            () =>
-                order.shiprocket?.awbCode
-                    ? shiprocket.trackByAWB(order.shiprocket.awbCode)
-                    : shiprocket.trackByShiprocketOrderId(order.shiprocket.orderId),
-            trackFallback
-        );
-    }
-
-    if (tracking) {
-        const orderDoc = await Order.findById(order._id);
-        if (orderDoc) {
-            await syncOrderFromShipment(orderDoc, tracking);
-            order.status = orderDoc.status;
-            order.timeline = orderDoc.timeline;
-            order.shiprocket = { ...(order.shiprocket || {}), status: orderDoc.shiprocket.status };
+        if (normalized) {
+            try { scan = await commitTracking(order, normalized); }
+            catch (e) {
+                if (e.code !== 11000 && e.code !== "CARRIER_CONFLICT") throw e;
+            }
         }
+        order = await Order.findOne({ ...query, _id: order._id });
+        if (!order) throw new AppError("No matching shipment or order found.", 404);
     }
+    const saved = order.shiprocket || {};
+    const awb = validAwb(saved.awbCode) ? saved.awbCode : null;
+    const delivery = order.delivery || {};
+    const special = delivery.status?.startsWith("rto_") || ["lost","damaged","undelivered","cancelled"].includes(delivery.status);
+    const status = ["returned","cancelled","delivered"].includes(order.status) ? order.status
+        : special ? delivery.status : order.status;
+    const publicOrder = { status: order.status, delivery: { status } };
+    const tracking = {
+        courier_name: saved.courierName || null,
+        current_status: status.replace(/_/g," "),
+        awb, etd: delivery.expectedDeliveryAt || null,
+        shipment_track_activities: [],
+    };
+    if (mode !== "awb") {
+        publicOrder.orderId = order.orderId;
+        publicOrder.shiprocket = { courierName: saved.courierName, awbCode: awb,
+            trackingUrl: trackingLink(awb), status: tracking.current_status };
+        tracking.track_url = trackingLink(awb);
+        if (scan && scan.awb === awb && scan.mappedStatus === status)
+            tracking.shipment_track_activities = sanitizeTrackingForPublic(scan).shipment_track_activities;
+        if (mode === "order") publicOrder.items = order.items.map(({name,quantity,image,price}) => ({name,quantity,image,price}));
+    }
+    return { success: true, trackType: mode, storeId: order.storeId, order: publicOrder, awb, tracking,
+        trackingError: hasRef && !scan && !blockedShipment(order) && order.status !== "delivered"
+            ? "Showing the last verified shipment status." : null };
+}
 
-    res.status(200).json({
-        success: true,
-        trackType: "order",
-        order: {
-            orderId: order.orderId,
-            status: order.status,
-            items: order.items,
-            pricing: order.pricing,
-            shippingAddress: {
-                city: order.shippingAddress?.city,
-                state: order.shippingAddress?.state,
-                pincode: order.shippingAddress?.pincode,
-            },
-            shiprocket: {
-                courierName: order.shiprocket?.courierName,
-                awbCode: order.shiprocket?.awbCode,
-                trackingUrl: order.shiprocket?.trackingUrl || (order.shiprocket?.awbCode ? `https://shiprocket.co/tracking/${order.shiprocket.awbCode}` : null),
-                status: order.shiprocket?.status,
-            },
-            timeline: order.timeline,
-            createdAt: order.createdAt,
-        },
-        tracking: sanitizeTrackingForPublic(tracking),
-    });
+const trackOrder = asyncHandler(async (req, res) => {
+    res.set("Cache-Control", "private, no-store");
+    if (!mongoose.isObjectIdOrHexString(req.params.id)) throw new AppError("Order not found", 404);
+    res.json(await trackingResponse({
+        _id: req.params.id, user: req.user._id, storeId: requestStoreId(req),
+    }, "account"));
+});
+
+const trackOrderPublic = asyncHandler(async (req, res) => {
+    res.set("Cache-Control", "private, no-store");
+    const { orderId, email, awb } = req.body || {};
+    const storeId = requestStoreId(req);
+    if (awb !== undefined) {
+        if (email !== undefined || orderId !== undefined || typeof awb !== "string" || !validAwb(awb.trim()))
+            throw new AppError("Invalid tracking number.", 400);
+        return res.json(await trackingResponse({storeId, "shiprocket.awbCode": awb.trim()}, "awb"));
+    }
+    if (typeof orderId !== "string" || !/^[\w-]{1,40}$/.test(orderId.trim()) ||
+        typeof email !== "string" || !email.trim() || email.trim().length > 254)
+        throw new AppError("Enter the Order ID and confirmation email.", 400);
+    const address = email.trim().toLowerCase();
+    return res.json(await trackingResponse({ storeId, orderId: orderId.trim().toUpperCase(), $or: [
+        { notificationEmail: address },
+        { user: null, isGuest: true, notificationEmail: null, "shippingAddress.email": address },
+    ] }, "order"));
 });
 
 // ---------------------------------------------------------------------------
@@ -2060,17 +1960,13 @@ const getAllOrders = asyncHandler(async (req, res) => {
     const limit = Math.min(Math.max(parseInt(req.query.limit) || 20, 1), 100);
     const skip = (page - 1) * limit;
     const status = req.query.status;
-    const storeId = req.query.storeId;
+    const scope = reportingScope(req.query.storeId);
+    if (status !== undefined && typeof status !== "string") throw new AppError("Invalid status filter", 400);
 
     const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim() : (typeof req.query.q === 'string' ? req.query.q.trim() : '');
     const search = escapeRegex(rawSearch);
 
-    const andClauses = [];
-
-    // Store filter for centralized admin dashboard
-    if (storeId && storeId !== 'all') {
-        andClauses.push({ storeId: storeId.trim().toLowerCase() });
-    }
+    const andClauses = [scope.match];
 
     // Status filter
     if (status && status !== 'all') {
@@ -2087,13 +1983,14 @@ const getAllOrders = asyncHandler(async (req, res) => {
         let matchingUserIds = [];
         try {
             const matchingUsers = await User.find({
+                ...scope.match, role: "user",
                 $or: [
                     { name: searchRegex },
                     { email: searchRegex },
                     { phone: searchRegex },
                 ],
-            }).select('_id').lean();
-            matchingUserIds = matchingUsers.map((u) => u._id);
+            }).select('_id storeId').lean();
+            matchingUserIds = matchingUsers;
         } catch (e) {
             matchingUserIds = [];
         }
@@ -2108,7 +2005,10 @@ const getAllOrders = asyncHandler(async (req, res) => {
         ];
 
         if (matchingUserIds.length > 0) {
-            searchOr.push({ user: { $in: matchingUserIds } });
+            for (const storeId of new Set(matchingUserIds.map(user => user.storeId))) {
+                searchOr.push({ storeId, isGuest: { $ne: true },
+                    user: { $in: matchingUserIds.filter(user => user.storeId === storeId).map(user => user._id) } });
+            }
         }
 
         andClauses.push({ $or: searchOr });
@@ -2121,14 +2021,15 @@ const getAllOrders = asyncHandler(async (req, res) => {
             .sort({ createdAt: -1, _id: -1 })
             .skip(skip)
             .limit(limit)
-            .populate('user', 'name email phone')
+            .populate('user', 'name email phone storeId role')
             .populate('items.productId', 'mainImage galleryImages')
-            .select('-__v -payment.checkoutTokenHash -payment.razorpaySignature'),
+            .select('-__v -payment.checkoutTokenHash -payment.razorpaySignature -checkoutKey -checkoutPayloadHash'),
         Order.countDocuments(filter),
     ]);
 
     const sanitizedOrders = orders.map((order) => {
         const doc = order.toObject ? order.toObject() : { ...order };
+        if (doc.isGuest || doc.user?.role !== "user" || doc.user?.storeId !== doc.storeId) doc.user = null;
         if (Array.isArray(doc.items)) {
             doc.items = doc.items.map((item) => {
                 const prodRef = item.productId;
@@ -2145,7 +2046,7 @@ const getAllOrders = asyncHandler(async (req, res) => {
 
     res.status(200).json({
         success: true,
-        orders: sanitizedOrders,
+        storeId: scope.id, orders: sanitizedOrders,
         pagination: { page, limit, totalCount: total, totalPages: Math.max(1, Math.ceil(total / limit)) },
     });
 });
@@ -2159,6 +2060,7 @@ const updateOrderStatus = asyncHandler(async (req, res) => {
         return cancelOrder(req, res);
     }
 
+    if (status === "returned") return confirmReturnOrder(req, res);
     const { order, changed } = await executeOrderTransition(req.params.id, status, {
         description,
         adminUser: req.admin,
@@ -2172,12 +2074,18 @@ const updateOrderStatus = asyncHandler(async (req, res) => {
 /**
  * POST /api/order/admin/:id/cancel — cancel with EXPLICIT lifecycle steps via shared service
  */
+function verifyAdminStore(req, order) {
+    if (!isValidStoreId(order.storeId) || req.body?.storeId !== order.storeId)
+        throw new AppError("Confirm the correct store and refresh this order.", 409);
+}
+
 const cancelOrder = asyncHandler(async (req, res) => {
     const order = await Order.findById(req.params.id);
     if (!order) throw new AppError("Order not found", 404);
 
+    verifyAdminStore(req, order);
     const result = await processOrderCancellation(order._id, {
-        reason: req.body.reason || "Order cancelled by admin",
+        storeId: order.storeId, reason: req.body.reason || "Order cancelled by admin",
         cancelledBy: "admin",
         actorId: req.user?._id || null,
     });
@@ -2197,25 +2105,11 @@ const adminRefundOrder = asyncHandler(async (req, res) => {
     const order = await Order.findById(req.params.id);
     if (!order) throw new AppError("Order not found", 404);
 
-    // Reconcile an existing in-flight refund first (covers lost-save and
-    // repeated admin clicks); adopt orphan refunds created at the gateway.
-    if (order.refund?.razorpayRefundId) {
-        await reconcileRefund(order);
-    } else if (order.payment.razorpayPaymentId) {
-        const adopted = await adoptOrphanRefund(order);
-        if (adopted) {
-            return res.status(200).json({ success: true, refund: adopted, order, message: "Existing gateway refund reconciled" });
-        }
-    }
-
-    const refund = await refundPaidOrder(order, req.body.reason || "Refund issued by store");
-
-    res.status(200).json({
-        success: true,
-        refund,
-        order,
-        message: `Refund ${refund.status} — ${refund.id}`,
-    });
+    verifyAdminStore(req, order);
+    if (!["cancelled","returned"].includes(order.status) && !order.fulfillmentHold?.active && !order.refund?.status)
+        throw new AppError("Confirm cancellation or physical return before refunding.", 409);
+    const refund = await refundPaidOrder(order);
+    res.status(200).json({ success: true, refund, order, message: "Refund " + refund.status });
 });
 
 /** POST /api/order/admin/:id/push-shiprocket — resumable courier push */
@@ -2223,6 +2117,9 @@ const adminPushToShiprocket = asyncHandler(async (req, res) => {
     const order = await Order.findById(req.params.id);
     if (!order) throw new AppError("Order not found", 404);
 
+    if (!isValidStoreId(order.storeId) || (req.body?.storeId && req.body.storeId !== order.storeId)) {
+        throw new AppError("Check the order store before dispatch.", 409);
+    }
     if (["cancelled", "returned"].includes(order.status)) {
         throw new AppError("Cannot push a cancelled/returned order.", 400);
     }
@@ -2233,9 +2130,11 @@ const adminPushToShiprocket = asyncHandler(async (req, res) => {
         return res.status(200).json({ success: true, order, message: "Fulfillment pipeline already complete" });
     }
 
+    if (order.fulfillment?.stage === "manual_review") throw new AppError("Review carrier mapping before dispatch.", 409);
     await pushToShiprocket(order);
 
-    const fresh = await Order.findById(req.params.id);
+    const fresh = await Order.findOne({_id: order._id, storeId:order.storeId});
+    if (!fresh || fresh.fulfillment?.stage === "manual_review") throw new AppError("Review carrier mapping before dispatch.", 409);
     res.status(200).json({
         success: true,
         order: fresh,
@@ -2255,10 +2154,14 @@ const checkDeliveryServiceability = asyncHandler(async (req, res) => {
         throw new AppError("PIN code is required.", 400);
     }
     const isCod = cod === "true" || cod === "1";
-    const result = await shiprocket.checkPincodeServiceability(pincode, { isCod });
+    const storeId = requestStoreId(req);
+    if (typeof pincode !== "string" || !/^\d{6}$/.test(pincode.trim())) throw new AppError("Invalid PIN code.", 400);
+    res.set("Cache-Control", "private, no-store");
+    const { reason, ...result } = await shiprocket.checkPincodeServiceability(pincode, { isCod, storeId });
     res.status(200).json({
         success: true,
         pincode: String(pincode).trim(),
+        storeId,
         ...result,
     });
 });
@@ -2275,6 +2178,7 @@ const codReconcileOrder = asyncHandler(async (req, res) => {
 
     const order = await Order.findById(req.params.id);
     if (!order) throw new AppError("Order not found", 404);
+    verifyAdminStore(req, order);
     if (order.payment?.method !== "cod") {
         throw new AppError("Only Cash on Delivery (COD) orders can be reconciled through this workflow.", 400);
     }
@@ -2285,7 +2189,19 @@ const codReconcileOrder = asyncHandler(async (req, res) => {
         remittanceStatus: "none",
     };
 
+    if (order.codAccounting.remittanceStatus === "remitted") throw new AppError("Already remitted.", 409);
+    if (amount !== undefined && (!Number.isFinite(amount) || amount <= 0 || !Number.isSafeInteger(toPaise(amount))))
+        throw new AppError("Enter a positive amount.", 400);
+    if (action === "confirm_remittance" && (!order.codAccounting.collectedAtDelivery || !order.codAccounting.collectedAmountPaise))
+        throw new AppError("Confirm COD collection before remittance.", 409);
+    order.$where = { storeId:order.storeId, "codAccounting.remittanceStatus":{ $ne:"remitted" },
+        "codAccounting.collectedAmountPaise":order.codAccounting.collectedAmountPaise || { $in:[0,null] } };
     if (action === "confirm_collection") {
+        if (amount === undefined || toPaise(amount) !== toPaise(order.pricing.total))
+            throw new AppError("Collection differs from the order. Record a discrepancy for review.", 409);
+        if (order.status !== "delivered" || order.codAccounting.collectedAtDelivery)
+            throw new AppError("Check delivery and existing collection before recording COD.", 409);
+        order.codAccounting.remittanceStatus = "pending";
         order.codAccounting.collectedAtDelivery = true;
         order.codAccounting.collectedAmountPaise = toPaise(amount ?? order.pricing?.total ?? 0);
         order.codAccounting.collectedAt = new Date();
@@ -2297,7 +2213,9 @@ const codReconcileOrder = asyncHandler(async (req, res) => {
             date: new Date(),
         });
     } else if (action === "confirm_remittance") {
-        const remittedPaise = amount !== undefined ? toPaise(amount) : (order.codAccounting.amountDuePaise || toPaise(order.pricing?.total || 0));
+        const remittedPaise = amount !== undefined ? toPaise(amount) : order.codAccounting.collectedAmountPaise;
+        if (remittedPaise !== order.codAccounting.collectedAmountPaise)
+            throw new AppError("Remittance differs from collection. Record a discrepancy for review.", 409);
         order.codAccounting.remittanceStatus = "remitted";
         order.codAccounting.remittedAmountPaise = remittedPaise;
         order.codAccounting.remittedAt = new Date();
@@ -2345,41 +2263,17 @@ const confirmReturnOrder = asyncHandler(async (req, res) => {
     const order = await Order.findById(req.params.id);
     if (!order) throw new AppError("Order not found", 404);
 
-    const adminEmail = req.admin?.email || req.user?.email || "admin";
-
-    if (!restock || condition === "damaged" || condition === "defective") {
-        order.returnInfo = order.returnInfo || {};
-        order.returnInfo.status = "confirmed";
-        order.returnInfo.confirmedAt = new Date();
-        order.returnInfo.stockRestored = false;
-        order.status = "returned";
-        const reasonDesc = `Physical return received by ${adminEmail} (condition: ${condition}, non-restocked).${notes ? " Notes: " + notes : ""}`;
-        order.timeline.push({
-            status: "Physical Return Confirmed (No Restock)",
-            description: reasonDesc,
-            date: new Date(),
-        });
-        await order.save();
-        return res.status(200).json({
-            success: true,
-            stockRestored: false,
-            message: "Physical return recorded without restocking.",
-            order,
-        });
-    }
-
+    verifyAdminStore(req, order);
     const result = await confirmPhysicalReturn(order._id, {
-        description: `Physical return verified and restocked by ${adminEmail}.${notes ? " Notes: " + notes : ""}`,
+        storeId: order.storeId, restock, condition,
+        description: "Physical return verified by admin. " + String(notes || "").slice(0, 500),
     });
-
-    const fresh = await Order.findById(order._id);
+    const fresh = await Order.findOne({_id:order._id,storeId:order.storeId});
     res.status(200).json({
-        success: true,
-        stockRestored: !result.alreadyRestored,
-        alreadyRestored: result.alreadyRestored || false,
-        message: result.alreadyRestored
-            ? "Physical return was already previously confirmed and restocked."
-            : "Physical return confirmed and inventory restored.",
+        success: true, stockRestored: !!fresh.returnInfo.stockRestored,
+        alreadyRestored: !!result.alreadyRestored, alreadyConfirmed: !!result.alreadyConfirmed,
+        message: result.alreadyConfirmed ? "Return already recorded. Inventory unchanged."
+            : fresh.returnInfo.stockRestored ? "Return recorded and stock restored." : "Return recorded without restocking.",
         order: fresh,
     });
 });
@@ -2392,6 +2286,30 @@ const resolveHoldOrder = asyncHandler(async (req, res) => {
     const { action = "clear_hold", notes } = req.body || {};
     const order = await Order.findById(req.params.id);
     if (!order) throw new AppError("Order not found", 404);
+
+    verifyAdminStore(req, order);
+    if (action === "retry_cancellation") {
+        const queued = await Order.findOneAndUpdate({
+            _id: order._id, storeId: order.storeId, "fulfillmentHold.active": true,
+            "cancellation.status": "requested", "cancellation.resolvedAt": null,
+            "cancellation.manualReview": true, "cancellation.retryAuthorized": { $ne: true },
+            "cancellation.claimToken": null,
+            status: { $nin: ["cancelled","returned","delivered","shipped","out_for_delivery","in_transit"] },
+        }, {
+            $set: {
+                "cancellation.manualReview": false,
+                "cancellation.retryAuthorized": true,
+                "cancellation.nextAttemptAt": new Date(),
+                "fulfillmentHold.reason": "Admin requested one cancellation retry.",
+            },
+            $push: { timeline: { status: "Cancellation review", description: "Admin authorized one further cancellation check.", date: new Date() } },
+        }, { returnDocument: "after" });
+        if (!queued) throw new AppError("Refresh this order before retrying cancellation.", 409);
+        return res.json({ success: true, message: "One cancellation retry queued. The order remains on hold.", order: queued });
+    }
+    if (order.cancellation?.status === "requested" && !order.cancellation.resolvedAt)
+        throw new AppError("Wait for courier confirmation or review the cancellation before clearing this hold.", 409);
+    if (!["clear_hold", "cancel_order"].includes(action)) throw new AppError("Invalid hold action", 400);
 
     if (!order.fulfillmentHold?.active) {
         return res.status(200).json({ success: true, message: "No active hold on this order.", order });
@@ -2407,7 +2325,7 @@ const resolveHoldOrder = asyncHandler(async (req, res) => {
         });
         return res.status(200).json({
             success: true,
-            message: "Order cancelled following hold resolution.",
+            message: cancelResult.message, finalized: cancelResult.finalized,
             order: cancelResult.order,
         });
     }
@@ -2440,42 +2358,23 @@ const handleShiprocketWebhook = asyncHandler(async (req, res) => {
         return res.status(400).json({ success: false, message: "Empty webhook payload" });
     }
 
-    const awb = payload.awb ? String(payload.awb).trim() : null;
-    const srOrderIdRaw = payload.sr_order_id ?? null;
-    const sourceOrderId = payload.order_id ? String(payload.order_id).trim() : null;
-    const srOrderIdNum = srOrderIdRaw != null && String(srOrderIdRaw).trim() !== "" ? Number(srOrderIdRaw) : null;
-    const hasSrId = srOrderIdNum != null && Number.isFinite(srOrderIdNum);
-
-    const conditions = [];
-    if (awb) conditions.push({ "shiprocket.awbCode": awb });
-    if (hasSrId) conditions.push({ "shiprocket.orderId": srOrderIdNum });
-    if (sourceOrderId) conditions.push({ orderId: sourceOrderId });
-
-    if (conditions.length === 0) {
-        console.log("[CarrierEvent] event received but no tracking identifier", { hasPayload: true });
-        return res.status(200).json({ success: true, matched: false });
+    const ignored = () => res.status(200).json({ success: true, matched: false });
+    try {
+        const ids = references(payload, true);
+        const conditions = [];
+        if (ids.awb) conditions.push({ "shiprocket.awbCode": ids.awb });
+        if (ids.shiprocketOrderId) conditions.push({ "shiprocket.orderId": ids.shiprocketOrderId });
+        if (ids.shipmentId) conditions.push({ "shiprocket.shipmentId": ids.shipmentId });
+        if (ids.source) conditions.push({ orderId: ids.source });
+        if (!conditions.length) return ignored();
+        const matches = await Order.find({ $or: conditions }).limit(2);
+        if (matches.length !== 1) return ignored();
+        const applied = await commitTracking(matches[0], payload, true);
+        return res.status(200).json({ success: true, matched: !!applied });
+    } catch (e) {
+        if (e.code === "CARRIER_CONFLICT" || e.code === 11000) return ignored();
+        throw e;
     }
-
-    const order = await Order.findOne({ $or: conditions });
-    if (!order) {
-        console.log("[CarrierEvent] event received but no matching local order", {
-            awb, srOrderId: hasSrId ? srOrderIdNum : null, sourceOrderId,
-        });
-        return res.status(200).json({ success: true, matched: false });
-    }
-
-    const trackingPayload = { ...payload };
-    if (awb) trackingPayload.awb = awb;
-    await syncOrderFromShipment(order, trackingPayload);
-    console.log("[CarrierEvent] event applied", {
-        localOrderId: order.orderId,
-        awb: awb || order.shiprocket?.awbCode || null,
-        shiprocketOrderId: hasSrId ? srOrderIdNum : (order.shiprocket?.orderId ?? null),
-        rawStatus: payload.current_status || payload.shipment_status || null,
-        rawStatusCode: payload.shipment_status_id ?? null,
-        matched: true,
-    });
-    res.status(200).json({ success: true, matched: true, orderId: order.orderId });
 });
 
 /**
@@ -2483,24 +2382,24 @@ const handleShiprocketWebhook = asyncHandler(async (req, res) => {
  * Explicitly cancel and release an unpaid checkout attempt cleanly.
  */
 const abandonCheckout = asyncHandler(async (req, res) => {
-    const { orderId, checkoutToken, reason } = req.body || {};
+    const { orderId } = req.body || {};
     if (!orderId || !isPlainString(orderId)) {
         throw new AppError("A valid order ID is required.", 400);
     }
 
     const order = await resolveOwnedOrder(orderId, req);
 
-    if (order.status === "cancelled" || order.cancellation?.status === "completed") {
-        return res.status(200).json({
-            success: true,
-            alreadyCancelled: true,
-            orderId: order.orderId,
-            message: "Order has already been cancelled and inventory released.",
-        });
+    if (order.payment?.method === "cod" || !["pending","failed"].includes(order.payment?.status)) {
+        throw new AppError("Only an unpaid prepaid checkout may be discarded.", 400);
     }
-
-    if (order.payment?.method === "cod" || order.payment?.status === "paid") {
-        throw new AppError("Cannot abandon a paid or Cash-on-Delivery order. Please use standard order cancellation.", 400);
+    if (order.status === "cancelled" || order.cancellation?.status === "completed") {
+        if (!order.resourcesReleased && order.reservation?.state !== "released") {
+            return res.status(503).json({success:false, code:"RELEASE_PENDING", message:"Inventory release is pending. Please retry."});
+        }
+        return res.status(200).json({success:true, finalized:true, alreadyCancelled:true, orderId:order.orderId});
+    }
+    if (!order.payment.razorpayOrderId) {
+        return res.status(503).json({success:false, code:"GATEWAY_UNCERTAIN", message:"Payment initialization is unresolved. Please recheck."});
     }
 
     // Safety gateway check: if a gateway order exists, authoritatively verify before cancelling
@@ -2553,19 +2452,36 @@ const abandonCheckout = asyncHandler(async (req, res) => {
         }
     }
 
-    const cancelReason = (reason && String(reason).trim().slice(0, 200)) || "Checkout cancelled by customer";
-    const result = await processOrderCancellation(order._id, {
-        reason: cancelReason,
-        cancelledBy: "customer",
-        actorId: req.user?._id || undefined,
+    // Only the same unpaid, undispatched checkout may transition. A capture,
+    // claim or fulfillment transition since the gateway read invalidates this attempt.
+    const now = new Date();
+    const closed = await Order.updateOne({
+        _id: order._id, storeId: order.storeId, user: req.user?._id || null,
+        isGuest: !req.user, status: "placed", "cancellation.status": "none",
+        "payment.method": { $ne: "cod" }, "payment.status": { $in: ["pending", "failed"] },
+        "payment.razorpayOrderId": order.payment.razorpayOrderId,
+        "shiprocket.orderId": null, "fulfillmentHold.active": { $ne: true },
+        "reservation.state": { $in: ["held", "release_requested", "released"] },
+    }, {
+        $set: {
+            status:"cancelled", "payment.status":"failed", "gatewayInit.nextAttemptAt":null,
+            "cancellation.status":"completed", "cancellation.requestedBy":"customer",
+            "cancellation.requestedAt":now, "cancellation.resolvedAt":now,
+            "cancellation.reason":"Unpaid checkout discarded", "cancellation.courierOutcome":"not_needed",
+            ...(order.reservation?.state === "released" ? {} : {
+                "reservation.retryable":true, "reservation.nextAttemptAt":now,
+            }),
+        },
+        $push: {timeline:{status:"Checkout cancelled",description:"Unpaid checkout discarded",date:now}},
     });
-
-    res.status(200).json({
-        success: true,
-        finalized: result.finalized,
-        orderId: order.orderId,
-        message: "Order cancelled and reserved inventory restored to shop.",
-    });
+    if (!closed.modifiedCount) {
+        return res.status(409).json({success:false,code:"CHECKOUT_CHANGED",message:"Order changed. Check payment status again."});
+    }
+    const result = await releaseReservation(order._id, { reason:"cancelled" });
+    if (!result.released && result.reason !== "already_released") {
+        return res.status(503).json({success:false,code:"RELEASE_PENDING",message:"Inventory release is pending. Please retry."});
+    }
+    res.status(200).json({success:true,finalized:true,orderId:order.orderId,message:"Unpaid checkout cancelled."});
 });
 
 /**
@@ -2586,7 +2502,7 @@ const claimGuestOrder = asyncHandler(async (req, res) => {
         throw new AppError("A valid checkout token is required to claim this order.", 400);
     }
 
-    const verifiedStoreId = toCanonicalStoreId(req.user.storeId || req.store?.id || "handloomer", "handloomer");
+    const verifiedStoreId = requestStoreId(req);
     const cleanOrderId = orderId.trim().toUpperCase();
     const cleanToken = checkoutToken.trim();
 
@@ -2612,7 +2528,7 @@ const claimGuestOrder = asyncHandler(async (req, res) => {
 
     // 4. Verify checkout capability token (cryptographic hash comparison)
     const tokenHash = hashToken(cleanToken);
-    if (!order.payment?.checkoutTokenHash || !safeCompare(tokenHash, order.payment.checkoutTokenHash)) {
+    if (order.isGuest !== true || !order.payment?.checkoutTokenHash || !safeCompare(tokenHash, order.payment.checkoutTokenHash)) {
         throw new AppError("Invalid checkout capability token.", 403);
     }
 
@@ -2623,14 +2539,18 @@ const claimGuestOrder = asyncHandler(async (req, res) => {
             _id: order._id,
             storeId: verifiedStoreId,
             user: null,
+            isGuest: true,
+            "payment.checkoutTokenHash": tokenHash,
         },
         {
             $set: {
                 user: req.user._id,
                 isGuest: false,
+                cartSettled: true,
             },
+            $unset: { "payment.checkoutTokenHash": 1 },
         },
-        { new: true }
+        { returnDocument: "after" }
     );
 
     if (!claimedOrder) {

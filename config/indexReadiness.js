@@ -13,8 +13,9 @@
  *  - Document safe migration steps when existing duplicate records block indexes.
  */
 
+import { Admin, AdminSession } from "../models/adminModel.js";
 import mongoose from "mongoose";
-import Order from "../models/orderModal.js";
+import Order, { gatewayIndexes, carrierIndexes } from "../models/orderModal.js";
 import Product from "../models/productModal.js";
 import Coupon from "../models/couponModal.js";
 import User from "../models/userModal.js";
@@ -22,6 +23,7 @@ import WebhookEvent from "../models/webhookEventModel.js";
 import EmailJob from "../models/emailJobModel.js";
 
 export const REQUIRED_COLLECTION_MODELS = [
+    Admin, AdminSession,
     Order,
     Product,
     Coupon,
@@ -36,6 +38,10 @@ export const REQUIRED_COLLECTION_MODELS = [
  * database readiness FAILS.
  */
 export const CRITICAL_UNIQUE_INDEXES = [
+    ...carrierIndexes.map(spec => ({ model: Order, modelName: "Order", ...spec, description: "One carrier reference per shipment" })),
+    ...gatewayIndexes.map(spec => ({ model: Order, modelName: "Order", ...spec, description: "One gateway reference per order" })),
+    { model: Admin, modelName: "Admin", key: { email: 1 }, options: { unique: true }, description: "Global admin email" },
+    { model: AdminSession, modelName: "AdminSession", key: { digest: 1 }, options: { unique: true }, description: "Admin session digest" },
     {
         model: Order,
         modelName: "Order",
@@ -131,7 +137,8 @@ async function verifyCriticalIndex(item) {
         }
     }
 
-    const found = existingIndexes.find((idx) => indexMatchesKey(idx.key, key));
+    const found = existingIndexes.find((idx) => indexMatchesKey(idx.key, key) &&
+        (!options.partialFilterExpression || (idx.unique && JSON.stringify(idx.partialFilterExpression) === JSON.stringify(options.partialFilterExpression))));
 
     if (found) {
         if (options.unique && !found.unique) {

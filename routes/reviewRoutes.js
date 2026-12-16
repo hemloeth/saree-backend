@@ -33,7 +33,8 @@ router.get("/admin/all", adminProtect, getAllReviewsAdmin);
 router.put("/admin/:id/status", adminProtect, updateReviewStatusAdmin);
 
 // Delete review (Admin or owner)
-router.delete("/:id", optionalProtect, deleteReview);
+router.delete("/admin/:id", adminProtect, deleteReview);
+router.delete("/:id", protect, deleteReview);
 
 // Recalculate stats route
 router.post("/product/:id/recalculate", protect, recalculateProductStats);

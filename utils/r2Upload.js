@@ -1,12 +1,31 @@
-import { PutObjectCommand, DeleteObjectCommand, DeleteObjectsCommand } from "@aws-sdk/client-s3";
-import { r2Client, R2_BUCKET_NAME, R2_PUBLIC_URL } from "../config/r2.js";
-import sharp from "sharp";
 import crypto from "crypto";
 import path from "path";
 
-/**
- * Generate a clean, unique file key
- */
+// Share a limit across main photos, galleries and concurrent requests.
+// Only decoding/encoding occupies a slot. R2 network I/O can overlap.
+const MAX_IMAGE_JOBS = 2;
+const waiting = [];
+let active = 0;
+let sharpPromise;
+
+async function encodeWebp(buffer, width, quality) {
+    if (active < MAX_IMAGE_JOBS) active++;
+    else await new Promise(resolve => waiting.push(resolve));
+    try {
+        sharpPromise ??= import("sharp").then(({ default: sharp }) => {
+            // Single-use uploads have no reusable libvips operations.
+            sharp.cache(false);
+            return sharp;
+        });
+        const sharp = await sharpPromise;
+        return await sharp(buffer).resize({ width, withoutEnlargement: true }).webp({ quality }).toBuffer();
+    } finally {
+        const next = waiting.shift();
+        if (next) next();
+        else active--;
+    }
+}
+
 function generateKey(folder, originalname = "", extension = "") {
     const randomHex = crypto.randomBytes(10).toString("hex");
     const sanitizedBase = path.basename(originalname, path.extname(originalname))
@@ -27,10 +46,12 @@ function generateKey(folder, originalname = "", extension = "") {
  * @returns {Promise<string>} - Full public URL of the uploaded asset
  */
 export async function uploadBufferToR2(buffer, key, contentType, cacheControl = "public, max-age=31536000, immutable") {
+    const { r2Client, R2_BUCKET_NAME, R2_PUBLIC_URL } = await import("../config/r2.js");
     if (!R2_BUCKET_NAME) {
         throw new Error("R2_BUCKET_NAME environment variable is not defined");
     }
 
+    const { PutObjectCommand } = await import("@aws-sdk/client-s3");
     const command = new PutObjectCommand({
         Bucket: R2_BUCKET_NAME,
         Key: key,
@@ -63,11 +84,7 @@ export async function uploadImage(buffer, originalname = "image", options = {}) 
     const quality = options.quality || 80;
 
     try {
-        // Optimize image to high-efficiency WebP with sharp
-        processedBuffer = await sharp(buffer)
-            .resize({ width, withoutEnlargement: true })
-            .webp({ quality })
-            .toBuffer();
+        processedBuffer = await encodeWebp(buffer, width, quality);
     } catch (error) {
         console.warn(`[Sharp Error] Failed to optimize image ${originalname}:`, error.message);
         // Fallback to original buffer and inspect extension
@@ -120,6 +137,7 @@ export function extractR2Key(url) {
         const parsed = new URL(url);
         let pathname = parsed.pathname.replace(/^\/+/, ""); // remove leading slashes
 
+        const R2_BUCKET_NAME = process.env.R2_BUCKET_NAME;
         // If pathname starts with bucket name (e.g. endpoint style), strip bucket name
         if (R2_BUCKET_NAME && pathname.startsWith(`${R2_BUCKET_NAME}/`)) {
             pathname = pathname.replace(`${R2_BUCKET_NAME}/`, "");
@@ -142,7 +160,9 @@ export function extractR2Key(url) {
  * @param {string} urlOrKey - The asset URL or object key to delete
  */
 export async function deleteFromR2(urlOrKey) {
-    if (!urlOrKey || !R2_BUCKET_NAME) return;
+    if (!urlOrKey) return;
+    const { r2Client, R2_BUCKET_NAME } = await import("../config/r2.js");
+    if (!R2_BUCKET_NAME) return;
 
     let key = urlOrKey;
     if (urlOrKey.startsWith("http://") || urlOrKey.startsWith("https://")) {
@@ -152,6 +172,7 @@ export async function deleteFromR2(urlOrKey) {
     if (!key) return;
 
     try {
+        const { DeleteObjectCommand } = await import("@aws-sdk/client-s3");
         const command = new DeleteObjectCommand({
             Bucket: R2_BUCKET_NAME,
             Key: key,
@@ -167,7 +188,7 @@ export async function deleteFromR2(urlOrKey) {
  * @param {string[]} urls - Array of asset URLs or keys
  */
 export async function deleteMultipleFromR2(urls) {
-    if (!urls || !urls.length || !R2_BUCKET_NAME) return;
+    if (!urls?.length) return;
 
     const deletions = urls
         .filter(Boolean)

@@ -2,77 +2,94 @@ import MarketingCollection from "../models/marketingCollectionModal.js";
 import { uploadImage } from "../utils/r2Upload.js";
 import { pickSchemaFields } from "../utils/security.js";
 
-// @desc    Get all marketing collections
-// @route   GET /api/marketing-collections
-// @access  Public
+const defaultCollections = [
+    {
+        key: "new-arrivals",
+        name: "New Arrivals",
+        title1: "Just",
+        title2: "Dropped",
+        description: "Explore our latest handcrafted linen saree arrivals, woven with love and modern charm.",
+        buttonText: "SHOP NEW ARRIVALS",
+        link: "/collections/new-arrivals",
+        image: "/images/celebrity-look.jpg"
+    },
+    {
+        key: "festive",
+        name: "Festive Collection",
+        title1: "Experience",
+        title2: "Festive Collection",
+        description: "Discover our latest curated festive sarees, handcrafted with elegance and tradition.",
+        buttonText: "SHOP COLLECTION",
+        link: "/collections/festive",
+        image: "/images/bridal-saree.jpg"
+    },
+    {
+        key: "big-sale",
+        name: "Big Sale Collection",
+        title1: "festive",
+        title2: "BIG SALE",
+        offer: "UP TO 60% OFF",
+        description: "Limited time offer on premium linen sarees - Don't miss out on these incredible deals!",
+        buttonText: "SHOP SALE NOW",
+        link: "/collections/offers",
+        image: "/images/designer-saree.jpg"
+    },
+    {
+        key: "celebrity",
+        name: "Celebrity Collection",
+        badge: "Celebrity Choice",
+        tagline: "Celebrity Collection",
+        titleColorPart: "Dress Like a",
+        titleItalicPart: "Star",
+        description: "Discover the exclusive collection favored by icons. Our Celebrity Collection brings red-carpet elegance to your wardrobe with premium linen sarees and sophisticated designs.",
+        buttonText: "Explore Collection",
+        link: "/collections/celebrity",
+        image: "/images/celebrity-collection.png",
+        stats: [
+            { number: "500+", label: "Styles" },
+            { number: "20+", label: "Celebrities" },
+            { number: "5★", label: "Rating" }
+        ]
+    }
+];
+
+// The list and individual banners can arrive in parallel on first load.
+// Coalesce that read locally. The unique key and insert-only updates also
+// protect edits made by a different worker while defaults are initializing.
+let pendingRead;
+
+async function readCollections() {
+    const rows = await MarketingCollection.find();
+    if (rows.length) return rows;
+
+    const now = new Date();
+    await MarketingCollection.bulkWrite(defaultCollections.map(banner => ({
+        updateOne: {
+            filter: { key: banner.key },
+            update: { $setOnInsert: { ...banner, createdAt: now, updatedAt: now } },
+            timestamps: false,
+            upsert: true
+        }
+    })), { ordered: false });
+
+    return MarketingCollection.find();
+}
+
+function loadCollections() {
+    if (!pendingRead) {
+        pendingRead = readCollections().finally(() => { pendingRead = undefined; });
+    }
+    return pendingRead;
+}
+
+// @route GET /api/marketing-collections
 export const getMarketingCollections = async (req, res) => {
     try {
-        let collections = await MarketingCollection.find();
-        
-        // If no collections exist, seed them
-        if (collections.length === 0) {
-            const defaults = [
-                {
-                    key: "new-arrivals",
-                    name: "New Arrivals",
-                    title1: "Just",
-                    title2: "Dropped",
-                    description: "Explore our latest handcrafted linen saree arrivals, woven with love and modern charm.",
-                    buttonText: "SHOP NEW ARRIVALS",
-                    link: "/collections/new-arrivals",
-                    image: "/images/celebrity-look.jpg"
-                },
-                {
-                    key: "festive",
-                    name: "Festive Collection",
-                    title1: "Experience",
-                    title2: "Festive Collection",
-                    description: "Discover our latest curated festive sarees, handcrafted with elegance and tradition.",
-                    buttonText: "SHOP COLLECTION",
-                    link: "/collections/festive",
-                    image: "/images/bridal-saree.jpg"
-                },
-                {
-                    key: "big-sale",
-                    name: "Big Sale Collection",
-                    title1: "festive",
-                    title2: "BIG SALE",
-                    offer: "UP TO 60% OFF",
-                    description: "Limited time offer on premium linen sarees - Don't miss out on these incredible deals!",
-                    buttonText: "SHOP SALE NOW",
-                    link: "/collections/offers",
-                    image: "/images/designer-saree.jpg"
-                },
-                {
-                    key: "celebrity",
-                    name: "Celebrity Collection",
-                    badge: "Celebrity Choice",
-                    tagline: "Celebrity Collection",
-                    titleColorPart: "Dress Like a",
-                    titleItalicPart: "Star",
-                    description: "Discover the exclusive collection favored by icons. Our Celebrity Collection brings red-carpet elegance to your wardrobe with premium linen sarees and sophisticated designs.",
-                    buttonText: "Explore Collection",
-                    link: "/collections/celebrity",
-                    image: "/images/celebrity-collection.png",
-                    stats: [
-                        { number: "500+", label: "Styles" },
-                        { number: "20+", label: "Celebrities" },
-                        { number: "5★", label: "Rating" }
-                    ]
-                }
-            ];
-            collections = await MarketingCollection.insertMany(defaults);
-        }
-        
-        res.status(200).json({
-            success: true,
-            data: collections
-        });
+        const data = await loadCollections();
+        res.status(200).json({ success: true, data });
     } catch (error) {
-        res.status(400).json({
-            success: false,
-            message: error.message
-        });
+        console.error("Marketing collection read failed", error);
+        res.status(500).json({ success: false, message: "Could not load collections" });
     }
 };
 
@@ -126,91 +143,27 @@ export const updateMarketingCollection = async (req, res) => {
     }
 };
 
-// @desc    Get single collection by key
-// @route   GET /api/marketing-collections/:key
-// @access  Public
+// @route GET /api/marketing-collections/:key
 export const getCollectionByKey = async (req, res) => {
     try {
         const { key } = req.params;
-        let collection = await MarketingCollection.findOne({ key });
-        
+        const rows = await loadCollections();
+        let collection = rows.find(item => item.key === key);
         if (!collection) {
-            const defaultCollections = {
-                "new-arrivals": {
-                    key: "new-arrivals",
-                    name: "New Arrivals",
-                    title1: "Just",
-                    title2: "Dropped",
-                    description: "Explore our latest handcrafted linen saree arrivals, woven with love and modern charm.",
-                    buttonText: "SHOP NEW ARRIVALS",
-                    link: "/collections/new-arrivals",
-                    image: "/images/celebrity-look.jpg"
-                },
-                "festive": {
-                    key: "festive",
-                    name: "Festive Collection",
-                    title1: "Experience",
-                    title2: "Festive Collection",
-                    description: "Discover our latest curated festive sarees, handcrafted with elegance and tradition.",
-                    buttonText: "SHOP COLLECTION",
-                    link: "/collections/festive",
-                    image: "/images/bridal-saree.jpg"
-                },
-                "big-sale": {
-                    key: "big-sale",
-                    name: "Big Sale Collection",
-                    title1: "festive",
-                    title2: "BIG SALE",
-                    offer: "UP TO 60% OFF",
-                    description: "Limited time offer on premium linen sarees - Don't miss out on these incredible deals!",
-                    buttonText: "SHOP SALE NOW",
-                    link: "/collections/offers",
-                    image: "/images/designer-saree.jpg"
-                }
-            };
+            const banner = defaultCollections.find(item => item.key === key);
+            if (!banner) return res.status(404).json({ success: false, message: "Collection not found" });
 
-            if (!defaultCollections[key] && key === "celebrity") {
-                defaultCollections["celebrity"] = {
-                    key: "celebrity",
-                    name: "Celebrity Collection",
-                    badge: "Celebrity Choice",
-                    tagline: "Celebrity Collection",
-                    titleColorPart: "Dress Like a",
-                    titleItalicPart: "Star",
-                    description: "Discover the exclusive collection favored by icons. Our Celebrity Collection brings red-carpet elegance to your wardrobe with premium linen sarees and sophisticated designs.",
-                    buttonText: "Explore Collection",
-                    link: "/collections/celebrity",
-                    image: "/images/celebrity-collection.png",
-                    stats: [
-                        { number: "500+", label: "Styles" },
-                        { number: "20+", label: "Celebrities" },
-                        { number: "5★", label: "Rating" }
-                    ]
-                };
-            }
-
-            if (Object.prototype.hasOwnProperty.call(defaultCollections, key)) {
-                try {
-                    collection = await MarketingCollection.create(defaultCollections[key]);
-                } catch (e) {
-                    collection = defaultCollections[key];
-                }
-            } else {
-                return res.status(404).json({
-                    success: false,
-                    message: "Collection not found"
-                });
-            }
+            // Keep the previous per-key fallback for a partially configured store.
+            const now = new Date();
+            collection = await MarketingCollection.findOneAndUpdate(
+                { key },
+                { $setOnInsert: { ...banner, createdAt: now, updatedAt: now } },
+                { new: true, upsert: true, timestamps: false }
+            );
         }
-
-        res.status(200).json({
-            success: true,
-            data: collection
-        });
+        res.status(200).json({ success: true, data: collection });
     } catch (error) {
-        res.status(400).json({
-            success: false,
-            message: error.message
-        });
+        console.error("Marketing banner read failed", error);
+        res.status(500).json({ success: false, message: "Could not load collection" });
     }
 };

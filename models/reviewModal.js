@@ -1,3 +1,4 @@
+import { VALID_STORE_IDS } from "../config/stores.js";
 import mongoose from "mongoose";
 
 const reviewSchema = new mongoose.Schema({
@@ -23,7 +24,8 @@ const reviewSchema = new mongoose.Schema({
     },
     storeId: {
         type: String,
-        default: "handloomer",
+        required: true,
+        enum: VALID_STORE_IDS,
         index: true,
     },
     rating: {
@@ -46,18 +48,19 @@ const reviewSchema = new mongoose.Schema({
     }],
     isApproved: {
         type: Boolean,
-        default: true,
+        default: false,
         index: true,
     },
     status: {
         type: String,
         enum: ["pending", "approved", "rejected"],
-        default: "approved",
+        default: "pending",
         index: true,
     },
 }, { timestamps: true });
 
 // Prevent a user from submitting more than one review per product
-reviewSchema.index({ user: 1, product: 1 }, { unique: true, sparse: true });
+reviewSchema.index({ storeId: 1, user: 1, product: 1 }, { unique: true, partialFilterExpression: { user: { $type: "objectId" } } });
+reviewSchema.index({ storeId: 1, product: 1, status: 1, createdAt: -1 });
 
 export default mongoose.model("Review", reviewSchema);

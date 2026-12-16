@@ -1,3 +1,5 @@
+import { reconcileRefund, adoptOrphanRefund } from "./orderCancellation.js";
+import { VALID_STORE_IDS } from "../config/stores.js";
 /**
  * Recovery sweeper — an INTERNAL background process, no public API surface.
  *
@@ -30,17 +32,12 @@ import razorpayInstance from "../config/razorpay.js";
 import { __lifecycle } from "../controllers/orderController.js";
 import {
     reconcileOrderPayments,
-    findPaymentRefunds,
-    refundOutcome,
     RZP_OUTCOME,
-    REFUND_LIST_OUTCOME,
 } from "../services/razorpayProvider.js";
 import {
     confirmPaymentCaptured,
     expirePendingPayment,
     releaseReservation,
-    finalizeRefundState,
-    adoptGatewayRefund,
     backoffDate,
 } from "../services/orderLifecycle.js";
 import { runFulfillmentSweep } from "../services/fulfillmentWorker.js";
@@ -355,92 +352,26 @@ async function replayWebhookEvents() {
 // ---------------------------------------------------------------------------
 // 5. Refund reconciliation — pending/unfinalized refund states
 // ---------------------------------------------------------------------------
-async function reconcileRefunds() {
+export async function reconcileRefunds() {
     const now = new Date();
-    // Includes "processed" so a refund the gateway confirmed but local
-    // finalization crashed before applying totals is still recovered (the
-    // `finalized: { $ne: true }` guard keeps it exactly-once).
     const due = await Order.find({
-        "refund.status": { $in: ["requested", "pending", "unknown", "processed"] },
+        storeId: { $in: VALID_STORE_IDS }, "payment.status": "paid",
+        "refund.status": { $in: ["requested","pending","unknown","processed"] },
         "refund.finalized": { $ne: true },
-        $or: [
-            { "refund.leaseExpiresAt": { $exists: false } },
-            { "refund.leaseExpiresAt": null },
-            { "refund.leaseExpiresAt": { $lt: now } },
-            { "refund.nextAttemptAt": { $lte: now } },
-        ],
-    })
-        .sort({ "refund.nextAttemptAt": 1 })
-        .limit(BATCH)
-        .select("_id orderId payment refund")
-        .lean();
-
+        $or: [{ "refund.nextAttemptAt": null }, { "refund.nextAttemptAt": { $lte: now } }],
+    }).sort({ "refund.nextAttemptAt": 1 }).limit(BATCH);
     for (const doc of due) {
+        let lastError = null;
         try {
-            if (!razorpayInstance) continue;
-            if (doc.refund.razorpayRefundId) {
-                // We know the refund — fetch its true gateway state.
-                const fresh = await razorpayInstance.refunds.fetch(doc.refund.razorpayRefundId);
-                const gw = refundOutcome(fresh);
-                if (gw === "processed" || gw === "failed") {
-                    await finalizeRefundState(doc._id, { providerStatus: gw });
-                    console.log(`[Sweeper] Refund ${doc.refund.razorpayRefundId} finalized as ${gw} for ${doc.orderId}`);
-                } else {
-                    // Still pending / unrecognized — schedule the next look.
-                    await Order.updateOne(
-                        { _id: doc._id },
-                        { $set: { "refund.nextAttemptAt": backoffDate(doc.refund.attempts || 1) } }
-                    ).catch(() => {});
-                }
-            } else if (doc.payment?.razorpayPaymentId) {
-                // Initiation response was lost — check the payment for refunds
-                // we already created (items[] shape via the provider adapter)
-                // and ADOPT one rather than re-issuing (never double-refund).
-                const res = await findPaymentRefunds(razorpayInstance, doc.payment.razorpayPaymentId);
-                if (res.outcome === REFUND_LIST_OUTCOME.FOUND) {
-                    const newest = res.refunds
-                        .filter((r) => ["processed", "pending", "written_out", "failed"].includes(r.status))
-                        .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))[0];
-                    if (newest) {
-                        await adoptGatewayRefund(doc._id, {
-                            refundId: newest.id,
-                            amountPaise: newest.amount,
-                            gatewayStatus: refundOutcome(newest),
-                            createdAt: newest.created_at,
-                        });
-                        console.log(`[Sweeper] Adopted orphan refund ${newest.id} for ${doc.orderId}`);
-                    }
-                }
-                // NONE / UNKNOWN → leave the durable intent; retry next tick with backoff.
-                if (res.outcome !== REFUND_LIST_OUTCOME.FOUND) {
-                    await Order.updateOne(
-                        { _id: doc._id },
-                        { $set: { "refund.nextAttemptAt": backoffDate(doc.refund.attempts || 1) } }
-                    ).catch(() => {});
-                }
-            }
-                } catch (err) {
-            const is404NotFound = err?.statusCode === 404 || err?.status === 404;
-            const isTestOrder = typeof doc.orderId === "string" && doc.orderId.startsWith("TEST-");
-
-            if (is404NotFound && isTestOrder) {
-                // Mock test order from automated tests not present on live gateway — mark resolved
-                await Order.updateOne(
-                    { _id: doc._id },
-                    { $set: { "refund.finalized": true, "refund.status": "failed", "refund.lastError": "Test order not found on gateway" } }
-                ).catch(() => {});
-                console.log(`[Sweeper] Resolved obsolete test refund record for ${doc.orderId}`);
-                continue;
-            }
-
-            // Provider error is NOT proof of absence — schedule another look.
-            await Order.updateOne(
-                { _id: doc._id },
-                { $set: { "refund.nextAttemptAt": backoffDate(doc.refund?.attempts || 1), "refund.lastError": String(err.message || err).slice(0, 500) } }
-            ).catch(() => {});
-            console.error(`[Sweeper] refund reconcile error for ${doc.orderId}:`, err?.message || err?.error?.description || err);
+            if (doc.refund.razorpayRefundId) await reconcileRefund(doc);
+            else await adoptOrphanRefund(doc);
+        } catch {
+            lastError = "Gateway refund requires verification";
         }
-        await sleep(20);
+        await Order.updateOne({ _id: doc._id, storeId: doc.storeId,
+            "payment.razorpayPaymentId": doc.payment.razorpayPaymentId, "refund.finalized": { $ne: true },
+            "refund.status": { $in: ["requested","pending","unknown","processed"] } },
+            { $set: { "refund.nextAttemptAt": backoffDate(doc.refund.attempts || 1), "refund.lastError":lastError } });
     }
 }
 

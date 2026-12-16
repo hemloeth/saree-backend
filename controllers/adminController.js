@@ -3,545 +3,121 @@ import User from "../models/userModal.js";
 import Product from "../models/productModal.js";
 import asyncHandler from "../utils/asyncHandler.js";
 import { escapeRegex } from "../utils/security.js";
+import { VALID_STORE_IDS } from "../config/stores.js";
+import { reportingScope, amounts, totals, financials, rupees, zone, period } from "../services/adminReporting.js";
 
-// ============================================================
-// DASHBOARD STATS
-// ============================================================
+const growth = (current = 0, previous = 0) =>
+    previous > 0 ? Math.round((current - previous) * 1000 / previous) / 10 : null;
 
-/**
- * Helper to compute accounting metrics for an order filter match
- */
-const buildAccountingPipeline = (matchFilter = {}) => [
-    { $match: matchFilter },
-    {
-        $facet: {
-            // 1. Gross Order Value: total of non-cancelled orders
-            gross: [
-                { $match: { status: { $ne: "cancelled" } } },
-                { $group: { _id: null, total: { $sum: "$pricing.total" } } },
-            ],
-            // 2. Captured Prepaid: prepaid orders where payment was captured
-            prepaid: [
-                {
-                    $match: {
-                        "payment.method": { $ne: "cod" },
-                        "payment.status": { $in: ["paid", "refunded"] },
-                    },
-                },
-                {
-                    $group: {
-                        _id: null,
-                        total: {
-                            $sum: {
-                                $ifNull: [
-                                    "$payment.amountPaid",
-                                    {
-                                        $ifNull: [
-                                            { $divide: ["$payment.amount", 100] },
-                                            "$pricing.total",
-                                        ],
-                                    },
-                                ],
-                            },
-                        },
-                    },
-                },
-            ],
-            // 3. Confirmed COD Collected: COD orders collected at delivery
-            codCollected: [
-                {
-                    $match: {
-                        "payment.method": "cod",
-                        $or: [
-                            { "codAccounting.collectedAtDelivery": true },
-                            { "payment.status": "paid" },
-                        ],
-                    },
-                },
-                {
-                    $group: {
-                        _id: null,
-                        total: {
-                            $sum: {
-                                $cond: [
-                                    { $gt: [{ $ifNull: ["$codAccounting.collectedAmountPaise", 0] }, 0] },
-                                    { $divide: ["$codAccounting.collectedAmountPaise", 100] },
-                                    "$pricing.total",
-                                ],
-                            },
-                        },
-                    },
-                },
-            ],
-            // 4. Processed Refunds: refunds actually processed
-            refunds: [
-                {
-                    $match: {
-                        $or: [
-                            { "payment.refundedAmount": { $gt: 0 } },
-                            { "refund.status": "processed" },
-                        ],
-                    },
-                },
-                {
-                    $group: {
-                        _id: null,
-                        total: {
-                            $sum: {
-                                $cond: [
-                                    { $gt: [{ $ifNull: ["$payment.refundedAmount", 0] }, 0] },
-                                    "$payment.refundedAmount",
-                                    {
-                                        $cond: [
-                                            { $eq: ["$refund.status", "processed"] },
-                                            { $divide: [{ $ifNull: ["$refund.amountPaise", 0] }, 100] },
-                                            0,
-                                        ],
-                                    },
-                                ],
-                            },
-                        },
-                    },
-                },
-            ],
-            // 5. COD Receivable / Remittance Pending: cash collected from customer, awaiting courier payout
-            codReceivable: [
-                {
-                    $match: {
-                        "payment.method": "cod",
-                        "codAccounting.remittanceStatus": "pending",
-                    },
-                },
-                {
-                    $group: {
-                        _id: null,
-                        total: {
-                            $sum: {
-                                $cond: [
-                                    { $gt: [{ $ifNull: ["$codAccounting.amountDuePaise", 0] }, 0] },
-                                    { $divide: ["$codAccounting.amountDuePaise", 100] },
-                                    "$pricing.total",
-                                ],
-                            },
-                        },
-                    },
-                },
-            ],
-        },
-    },
-];
-
-const extractAccounting = (facetResult) => {
-    const gross = facetResult?.gross?.[0]?.total || 0;
-    const prepaid = facetResult?.prepaid?.[0]?.total || 0;
-    const cod = facetResult?.codCollected?.[0]?.total || 0;
-    const refunds = facetResult?.refunds?.[0]?.total || 0;
-    const codReceivable = facetResult?.codReceivable?.[0]?.total || 0;
-    const netCollected = Math.max(0, prepaid + cod - refunds);
-
-    return {
-        grossOrderValue: Math.round(gross * 100) / 100,
-        capturedPrepaid: Math.round(prepaid * 100) / 100,
-        confirmedCodCollected: Math.round(cod * 100) / 100,
-        processedRefunds: Math.round(refunds * 100) / 100,
-        netCollectedAmount: Math.round(netCollected * 100) / 100,
-        codRemittancePending: Math.round(codReceivable * 100) / 100,
-    };
-};
-
-/**
- * GET /api/admin/stats — Dashboard overview stats
- * Distinguishes Gross Order Value from Net Collected Amount
- */
 const getDashboardStats = asyncHandler(async (req, res) => {
+    const { id, match } = reportingScope(req.query?.storeId);
     const now = new Date();
-    const thisMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-    const lastMonthEnd = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59);
-
-    const storeFilter = req.query?.storeId && req.query.storeId !== "all"
-        ? { storeId: req.query.storeId.trim().toLowerCase() }
-        : {};
-
-    const [
-        allTimeFinancials,
-        thisMonthFinancials,
-        lastMonthFinancials,
-        totalOrders,
-        thisMonthOrders,
-        lastMonthOrders,
-        activeOrders,
-        totalCustomers,
-        thisMonthCustomers,
-        totalProducts,
-        lowStockProducts,
-        outOfStockProducts,
-    ] = await Promise.all([
-        Order.aggregate(buildAccountingPipeline(storeFilter)),
-        Order.aggregate(buildAccountingPipeline({ ...storeFilter, createdAt: { $gte: thisMonthStart } })),
-        Order.aggregate(buildAccountingPipeline({ ...storeFilter, createdAt: { $gte: lastMonthStart, $lte: lastMonthEnd } })),
-        Order.countDocuments(storeFilter),
-        Order.countDocuments({ ...storeFilter, createdAt: { $gte: thisMonthStart } }),
-        Order.countDocuments({ ...storeFilter, createdAt: { $gte: lastMonthStart, $lte: lastMonthEnd } }),
-        Order.countDocuments({
-            ...storeFilter,
-            status: { $in: ["placed", "confirmed", "processing", "shipped", "in_transit", "out_for_delivery"] },
-        }),
-        User.countDocuments(storeFilter),
-        User.countDocuments({ ...storeFilter, createdAt: { $gte: thisMonthStart } }),
-        Product.countDocuments(),
-        Product.countDocuments({ stock: { $gt: 0, $lte: 10 } }),
-        Product.countDocuments({ stock: 0 }),
+    const start = period(now,"month").start;
+    const prev = period(now,"month",-1).start;
+    const group = { $group: { _id:null, ...totals } };
+    const customer = { ...match, role:"user" };
+    const [rows, customers, added, products, low, out, unmappedOrders, unmappedAccounts] = await Promise.all([
+        Order.aggregate([{ $match:match }, ...amounts(), { $facet:{
+            all:[group],
+            stores:[{ $group:{ _id:"$storeId", ...totals } }],
+            current:[{ $match:{ createdAt:{ $gte:start } } },group],
+            previous:[{ $match:{ createdAt:{ $gte:prev,$lt:start } } },group],
+        } }]),
+        User.countDocuments(customer), User.countDocuments({...customer,createdAt:{ $gte:start }}),
+        Product.countDocuments(), Product.countDocuments({stock:{ $gt:0,$lte:5 }}),
+        Product.countDocuments({stock:{ $lte:0 }}),
+        id === "all" ? Order.countDocuments({storeId:{ $nin:VALID_STORE_IDS }}) : 0,
+        id === "all" ? User.countDocuments({role:"user",storeId:{ $nin:VALID_STORE_IDS }}) : 0,
     ]);
-
-    const allTime = extractAccounting(allTimeFinancials[0]);
-    const thisMonth = extractAccounting(thisMonthFinancials[0]);
-    const lastMonth = extractAccounting(lastMonthFinancials[0]);
-
-    const revenueGrowth = lastMonth.netCollectedAmount > 0
-        ? (((thisMonth.netCollectedAmount - lastMonth.netCollectedAmount) / lastMonth.netCollectedAmount) * 100).toFixed(1)
-        : thisMonth.netCollectedAmount > 0 ? "100" : "0";
-
-    const orderGrowth = lastMonthOrders > 0
-        ? (((thisMonthOrders - lastMonthOrders) / lastMonthOrders) * 100).toFixed(1)
-        : thisMonthOrders > 0 ? "100" : "0";
-
-    res.status(200).json({
-        success: true,
-        stats: {
-            revenue: {
-                total: allTime.netCollectedAmount,
-                thisMonth: thisMonth.netCollectedAmount,
-                growth: parseFloat(revenueGrowth),
-            },
-            financials: allTime,
-            orders: {
-                total: totalOrders,
-                active: activeOrders,
-                thisMonth: thisMonthOrders,
-                growth: parseFloat(orderGrowth),
-            },
-            customers: {
-                total: totalCustomers,
-                newThisMonth: thisMonthCustomers,
-            },
-            products: {
-                total: totalProducts,
-                lowStock: lowStockProducts,
-                outOfStock: outOfStockProducts,
-            },
-        },
+    const all = rows[0].all[0] || {}, month = rows[0].current[0] || {}, last = rows[0].previous[0] || {};
+    const byStore = (id === "all" ? VALID_STORE_IDS : [id]).map(storeId => {
+        const row = rows[0].stores.find(item => item._id === storeId) || {};
+        return { storeId, sales:row.sales || 0, orders:row.count || 0,
+            cancelled:row.cancelled || 0, returned:row.returned || 0, ...financials(row) };
     });
+    res.status(200).json({ success:true, storeId:id, stats:{
+        byStore,
+        revenue:{total:rupees(all.net),thisMonth:rupees(month.net),growth:growth(month.net,last.net)},
+        financials:financials(all),
+        orders:{total:all.count || 0, active:all.active || 0, sales:all.sales || 0,
+            cancelled:all.cancelled || 0, returned:all.returned || 0,
+            thisMonth:month.count || 0, growth:growth(month.count,last.count)},
+        customers:{total:customers,newThisMonth:added},
+        products:{total:products,lowStock:low,outOfStock:out,shared:true},
+        unmappedOrders,unmappedAccounts,
+    } });
 });
 
-/**
- * GET /api/admin/revenue-chart — Monthly revenue data for charts
- * Based on collected net revenue
- */
-const getRevenueChart = asyncHandler(async (req, res) => {
-    const now = new Date();
-    const twelveMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 11, 1);
-
-    const monthlyRevenue = await Order.aggregate([
-        {
-            $match: {
-                createdAt: { $gte: twelveMonthsAgo },
-                status: { $ne: "cancelled" },
-                $or: [
-                    { "payment.method": { $ne: "cod" }, "payment.status": { $in: ["paid", "refunded"] } },
-                    { "payment.method": "cod", "codAccounting.collectedAtDelivery": true },
-                    { "payment.method": "cod", "payment.status": "paid" },
-                ],
-            },
-        },
-        {
-            $group: {
-                _id: {
-                    year: { $year: "$createdAt" },
-                    month: { $month: "$createdAt" },
-                },
-                total: {
-                    $sum: {
-                        $subtract: [
-                            { $ifNull: ["$payment.amountPaid", "$pricing.total"] },
-                            { $ifNull: ["$payment.refundedAmount", 0] },
-                        ],
-                    },
-                },
-                count: { $sum: 1 },
-            },
-        },
-        { $sort: { "_id.year": 1, "_id.month": 1 } },
-    ]);
-
-    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    const chartData = [];
-
-    for (let i = 11; i >= 0; i--) {
-        const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-        const year = d.getFullYear();
-        const month = d.getMonth() + 1; // 1-indexed
-
-        const found = monthlyRevenue.find(
-            (r) => r._id.year === year && r._id.month === month
-        );
-
-        chartData.push({
-            name: months[d.getMonth()],
-            total: found ? Math.max(0, Math.round(found.total * 100) / 100) : 0,
-            orders: found ? found.count : 0,
+function chart(unit, count) {
+    return asyncHandler(async (req,res) => {
+        const { id, match } = reportingScope(req.query?.storeId);
+        const now = new Date();
+        const dates = Array.from({length:count},(_,i)=>period(now,unit,i-count+1));
+        const monthly = unit === "month";
+        const rows = await Order.aggregate([
+            { $match:{...match,createdAt:{ $gte:dates[0].start,$lt:period(now,unit,1).start }} },
+            ...amounts(),
+            { $group:{_id:{ $dateToString:{ date:"$createdAt",format:monthly ? "%Y-%m" : "%Y-%m-%d",timezone:zone }},
+                net:{ $sum:"$netPaise" }, sales:{ $sum:"$sale" }} },
+        ]);
+        const chartData = dates.map(({key,name}) => {
+            const row = rows.find(r=>r._id===key);
+            const value = rupees(row?.net), sales = row?.sales || 0;
+            return monthly ? {key,name,total:value,orders:sales} : {key,name,revenue:value,sales};
         });
-    }
-
-    res.status(200).json({ success: true, chartData });
-});
-
-/**
- * GET /api/admin/sales-chart — Daily sales for last 7 days
- */
-const getSalesChart = asyncHandler(async (req, res) => {
-    const now = new Date();
-    const sevenDaysAgo = new Date(now);
-    sevenDaysAgo.setDate(now.getDate() - 6);
-    sevenDaysAgo.setHours(0, 0, 0, 0);
-
-    const dailySales = await Order.aggregate([
-        {
-            $match: {
-                createdAt: { $gte: sevenDaysAgo },
-                status: { $ne: "cancelled" },
-                $or: [
-                    { "payment.method": { $ne: "cod" }, "payment.status": { $in: ["paid", "refunded"] } },
-                    { "payment.method": "cod", "codAccounting.collectedAtDelivery": true },
-                    { "payment.method": "cod", "payment.status": "paid" },
-                ],
-            },
-        },
-        {
-            $group: {
-                _id: {
-                    year: { $year: "$createdAt" },
-                    month: { $month: "$createdAt" },
-                    day: { $dayOfMonth: "$createdAt" },
-                },
-                sales: { $sum: 1 },
-                revenue: {
-                    $sum: {
-                        $subtract: [
-                            { $ifNull: ["$payment.amountPaid", "$pricing.total"] },
-                            { $ifNull: ["$payment.refundedAmount", 0] },
-                        ],
-                    },
-                },
-            },
-        },
-        { $sort: { "_id.year": 1, "_id.month": 1, "_id.day": 1 } },
-    ]);
-
-    const days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const chartData = [];
-
-    for (let i = 6; i >= 0; i--) {
-        const d = new Date(now);
-        d.setDate(now.getDate() - i);
-
-        const found = dailySales.find(
-            (r) =>
-                r._id.year === d.getFullYear() &&
-                r._id.month === d.getMonth() + 1 &&
-                r._id.day === d.getDate()
-        );
-
-        chartData.push({
-            name: days[d.getDay()],
-            sales: found ? found.sales : 0,
-            revenue: found ? Math.max(0, Math.round(found.revenue * 100) / 100) : 0,
-        });
-    }
-
-    res.status(200).json({ success: true, chartData });
-});
-
-// ============================================================
-// CUSTOMERS
-// ============================================================
-
-/**
- * GET /api/admin/customers — List all customers with collected order stats
- * Query: ?page=1&limit=20&search=query
- */
-const getCustomers = asyncHandler(async (req, res) => {
-    const page = Math.max(1, parseInt(req.query.page) || 1);
-    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit) || 20));
-    const skip = (page - 1) * limit;
-
-    const rawSearch = typeof req.query.search === "string" ? req.query.search.trim() : "";
-    const search = escapeRegex(rawSearch);
-
-    const filter = {};
-    if (req.query.storeId && req.query.storeId !== 'all') {
-        filter.storeId = req.query.storeId.trim().toLowerCase();
-    }
-    if (search) {
-        filter.$or = [
-            { name: { $regex: search, $options: "i" } },
-            { email: { $regex: search, $options: "i" } },
-            { phone: { $regex: search, $options: "i" } },
-        ];
-    }
-
-    // 1. Fetch paginated users and total matching users
-    const [users, totalMatchingUsers] = await Promise.all([
-        User.find(filter)
-            .sort({ createdAt: -1 })
-            .skip(skip)
-            .limit(limit)
-            .select("name email phone storeId createdAt")
-            .lean(),
-        User.countDocuments(filter),
-    ]);
-
-    const userIds = users.map((u) => u._id);
-
-    // 2. Fetch order stats for these users based on collected spend
-    const orderStats = await Order.aggregate([
-        {
-            $match: {
-                user: { $in: userIds },
-                status: { $ne: "cancelled" },
-                $or: [
-                    { "payment.method": { $ne: "cod" }, "payment.status": { $in: ["paid", "refunded"] } },
-                    { "payment.method": "cod", "codAccounting.collectedAtDelivery": true },
-                    { "payment.method": "cod", "payment.status": "paid" },
-                ],
-            },
-        },
-        {
-            $group: {
-                _id: "$user",
-                totalOrders: { $sum: 1 },
-                totalSpent: {
-                    $sum: {
-                        $subtract: [
-                            { $ifNull: ["$payment.amountPaid", "$pricing.total"] },
-                            { $ifNull: ["$payment.refundedAmount", 0] },
-                        ],
-                    },
-                },
-                lastOrderDate: { $max: "$createdAt" },
-            },
-        },
-    ]);
-
-    const statsMap = {};
-    orderStats.forEach((s) => {
-        statsMap[s._id.toString()] = s;
+        res.status(200).json({success:true,storeId:id,chartData});
     });
+}
 
-    const customers = users.map((user) => {
-        const stats = statsMap[user._id.toString()] || {};
-        const totalSpent = Math.max(0, stats.totalSpent || 0);
-        const totalOrders = stats.totalOrders || 0;
-
-        let status = "inactive";
-        if (totalOrders > 0) status = "active";
-        if (totalSpent >= 10000) status = "vip";
-
-        return {
-            _id: user._id,
-            name: user.name,
-            email: user.email,
-            phone: user.phone || "",
-            createdAt: user.createdAt,
-            totalOrders,
-            totalSpent: Math.round(totalSpent * 100) / 100,
-            lastOrderDate: stats.lastOrderDate || null,
-            status,
-        };
-    });
-
-    // 3. Compute global customer summary across the full database (not just the current page)
-    const [totalCustomersGlobal, globalOrderStats] = await Promise.all([
-        User.countDocuments(),
-        Order.aggregate([
-            {
-                $match: {
-                    user: { $ne: null },
-                    status: { $ne: "cancelled" },
-                    $or: [
-                        { "payment.method": { $ne: "cod" }, "payment.status": { $in: ["paid", "refunded"] } },
-                        { "payment.method": "cod", "codAccounting.collectedAtDelivery": true },
-                        { "payment.method": "cod", "payment.status": "paid" },
-                    ],
-                },
-            },
-            {
-                $group: {
-                    _id: "$user",
-                    totalSpent: {
-                        $sum: {
-                            $subtract: [
-                                { $ifNull: ["$payment.amountPaid", "$pricing.total"] },
-                                { $ifNull: ["$payment.refundedAmount", 0] },
-                            ],
-                        },
-                    },
-                    orderCount: { $sum: 1 },
-                },
-            },
-        ]),
+// Match both sides of the account join, including in the combined view.
+// A guest checkout counts in the dashboard but cannot be attributed by email.
+const getCustomers = asyncHandler(async (req,res) => {
+    const { id, match } = reportingScope(req.query?.storeId);
+    const page = Math.max(1, parseInt(req.query.page,10) || 1);
+    const limit = Math.min(100,Math.max(1,parseInt(req.query.limit,10) || 20));
+    const filter = {...match,role:"user"};
+    const search = typeof req.query.search === "string" ? req.query.search.trim().slice(0,160) : "";
+    if (search) filter.$or = ["name","email","phone"].map(k=>({[k]:{ $regex:escapeRegex(search),$options:"i" }}));
+    const [result] = await User.aggregate([
+        { $match:filter },
+        { $sort:{createdAt:-1,_id:-1} },
+        { $project:{name:1,email:1,phone:1,storeId:1,createdAt:1} },
+        { $lookup:{
+            from:Order.collection.name, localField:"_id",foreignField:"user",let:{store:"$storeId"},
+            pipeline:[
+                { $match:{ isGuest:{ $ne:true },$expr:{ $eq:["$storeId","$$store"] } } },
+                ...amounts(),
+                { $group:{ _id:null,spent:{ $sum:"$netPaise" },count:{ $sum:1 },
+                    sales:{ $sum:"$sale" },latest:{ $max:"$createdAt" }} },
+            ],as:"activity",
+        } },
+        { $set:{ activity:{ $first:"$activity" } } },
+        { $set:{ spent:{ $ifNull:["$activity.spent",0] },totalOrders:{ $ifNull:["$activity.count",0] },
+            lastOrderDate:{ $ifNull:["$activity.latest",null] },active:{ $gt:[{ $ifNull:["$activity.sales",0] },0] } } },
+        { $set:{ vip:{ $and:["$active",{ $gte:["$spent",1000000] }] } } },
+        { $facet:{
+            customers:[{ $skip:(page-1)*limit },{ $limit:limit }],
+            summary:[{ $group:{_id:null,total:{ $sum:1 },spent:{ $sum:"$spent" },
+                active:{ $sum:{ $cond:["$active",1,0] } },vip:{ $sum:{ $cond:["$vip",1,0] } }} }],
+        } },
     ]);
+    const summary = result.summary[0] || {}, total = summary.total || 0;
+    const customers = result.customers.map(({activity,active,vip,spent,...user}) => ({
+        ...user,totalSpent:rupees(spent),status:vip ? "vip" : active ? "active" : "inactive",
+    }));
+    res.status(200).json({success:true,storeId:id,customers,
+        summary:{total,active:summary.active || 0,vip:summary.vip || 0,totalRevenue:rupees(summary.spent)},
+        pagination:{page,limit,totalCount:total,totalPages:Math.max(1,Math.ceil(total/limit))}});
+});
 
-    let activeCount = 0;
-    let vipCount = 0;
-    let totalCollectedRevenue = 0;
-
-    for (const stat of globalOrderStats) {
-        if (stat.orderCount > 0) activeCount++;
-        const spent = Math.max(0, stat.totalSpent || 0);
-        if (spent >= 10000) vipCount++;
-        totalCollectedRevenue += spent;
+const getRecentOrders = asyncHandler(async (req,res) => {
+    const { id, match } = reportingScope(req.query?.storeId);
+    const orders = await Order.find(match).sort({createdAt:-1,_id:-1}).limit(5)
+        .populate("user","name storeId role").select("orderId storeId status pricing.total createdAt user isGuest items.quantity").lean();
+    for (const o of orders) {
+        if (o.isGuest || o.user?.role !== "user" || o.user?.storeId !== o.storeId) o.user = null;
     }
-
-    res.status(200).json({
-        success: true,
-        customers,
-        summary: {
-            total: totalCustomersGlobal,
-            active: activeCount,
-            vip: vipCount,
-            totalRevenue: Math.round(totalCollectedRevenue * 100) / 100,
-        },
-        pagination: {
-            page,
-            limit,
-            totalCount: totalMatchingUsers,
-            totalPages: Math.max(1, Math.ceil(totalMatchingUsers / limit)),
-        },
-    });
+    res.status(200).json({success:true,storeId:id,orders});
 });
 
-/**
- * GET /api/admin/recent-orders — Last 5 orders for dashboard
- */
-const getRecentOrders = asyncHandler(async (req, res) => {
-    const filter = req.query?.storeId && req.query.storeId !== "all"
-        ? { storeId: req.query.storeId.trim().toLowerCase() }
-        : {};
-
-    const orders = await Order.find(filter)
-        .sort({ createdAt: -1 })
-        .limit(5)
-        .populate("user", "name email")
-        .select("orderId status pricing createdAt user items");
-
-    res.status(200).json({ success: true, orders });
-});
-
-export default {
-    getDashboardStats,
-    getRevenueChart,
-    getSalesChart,
-    getCustomers,
-    getRecentOrders,
-};
+export default { getDashboardStats, getRevenueChart:chart("month",12), getSalesChart:chart("day",7), getCustomers, getRecentOrders };

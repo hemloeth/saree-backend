@@ -1,3 +1,5 @@
+import { references, requireMatch } from "./shipmentIdentity.js";
+import { getStore } from "../config/stores.js";
 /**
  * Shiprocket API Service
  * Handles authentication, order creation, courier assignment, and tracking.
@@ -216,7 +218,9 @@ function calculateWeight(order) {
  * @param {Object} order - Our database Order document
  */
 async function createShiprocketOrder(order) {
-    const pickupLocation = process.env.SHIPROCKET_PICKUP_LOCATION || "Primary";
+    const { pickupLocation } = getStore(order.storeId);
+    const recipient = order.notificationEmail || (!order.user && order.shippingAddress.email);
+    if (!recipient) throw Object.assign(new Error("Missing shipment notification address"), {code:"CARRIER_CONFLICT"});
     const weight = calculateWeight(order);
 
     // Resolve state abbreviation to full name
@@ -235,7 +239,7 @@ async function createShiprocketOrder(order) {
         billing_pincode: order.shippingAddress.pincode,
         billing_state: stateName,
         billing_country: "India",
-        billing_email: order.shippingAddress.email,
+        billing_email: recipient,
         billing_phone: order.shippingAddress.phone,
         shipping_is_billing: true,
         order_items: order.items.map((item) => ({
@@ -315,6 +319,8 @@ async function assignCourier(shipmentId, orderDetails = {}) {
                 courierName: cheapest.courier_name,
                 courierCompanyId: cheapest.courier_company_id,
                 awbCode: assignment.response?.data?.awb_code || null,
+                shipmentId: assignment.response?.data?.shipment_id,
+                shiprocketOrderId: assignment.response?.data?.order_id,
             };
         }
 
@@ -336,19 +342,20 @@ const MAX_CACHE_ENTRIES = 500;
  * Distinguishes: serviceable (prepaid & COD), prepaid-only (COD unavailable),
  * unserviceable (no couriers), and provider-unknown (provider down / network error).
  */
-export async function checkPincodeServiceability(deliveryPincode, { weight = 0.5 } = {}) {
+export async function checkPincodeServiceability(deliveryPincode, { weight = 0.5, storeId } = {}) {
     if (!deliveryPincode || !/^\d{6}$/.test(String(deliveryPincode).trim())) {
         return { serviceable: false, codAvailable: false, outcome: "unserviceable", reason: "invalid_pincode" };
     }
     const cleanPin = String(deliveryPincode).trim();
-    const cacheKey = `${cleanPin}:${weight}`;
+    const { pickupPincode } = getStore(storeId);
+    const cacheKey = [storeId, pickupPincode, cleanPin, weight].join(":");
     const now = Date.now();
     const cached = serviceabilityCache.get(cacheKey);
     if (cached && now - cached.timestamp < SERVICEABILITY_CACHE_TTL_MS) {
         return cached.data;
     }
 
-    const pickupPincode = process.env.SHIPROCKET_PICKUP_PINCODE || "812002";
+
 
     try {
         const prepaidParams = new URLSearchParams({
@@ -564,7 +571,13 @@ export function normalizeShipmentDetail(raw) {
 
 async function getShipmentDetail(shipmentId) {
     const data = await shiprocketFetch(`/shipments/${shipmentId}`);
-    return normalizeShipmentDetail(data);
+    const ids = references(data);
+    const detail = normalizeShipmentDetail(data);
+    requireMatch(detail?.shipmentId != null && Number(detail.shipmentId) === Number(shipmentId));
+    if (ids.shipmentId) requireMatch(ids.shipmentId === Number(shipmentId));
+    if (ids.awb) requireMatch(ids.awb === detail.awb);
+    if (ids.shiprocketOrderId) requireMatch(ids.shiprocketOrderId === Number(detail.shiprocketOrderId));
+    return detail;
 }
 
 /**
@@ -705,11 +718,13 @@ async function findShipmentByOurOrderId(ourOrderId) {
         envelope.from !== undefined
     );
 
-    const match = records.find((o) => {
+    const matches = records.filter((o) => {
         const theirOrderId = o?.order_id ?? o?.display_order_id;
         return theirOrderId && String(theirOrderId).trim().toUpperCase() === trimmed.toUpperCase();
     });
 
+    if (matches.length > 1) return { outcome: "UNKNOWN", reason: "ambiguous_order" };
+    const [match] = matches;
     if (match) {
         const srOrderId = match.id ?? match.order_id ?? null;   // Shiprocket numeric ORDER id
         const shipmentId = match.shipment_id ?? null;           // DISTINCT shipment id — never default to order id

@@ -1,9 +1,11 @@
+import { VALID_STORE_IDS } from "../config/stores.js";
 import mongoose from "mongoose";
 
 const otpSchema = new mongoose.Schema({
     storeId: {
         type: String,
-        default: "handloomer",
+        required: function () { return this.purpose !== "admin_login"; },
+        enum: VALID_STORE_IDS,
         index: true,
     },
     email: {

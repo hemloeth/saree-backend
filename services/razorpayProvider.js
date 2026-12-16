@@ -172,6 +172,8 @@ export async function findPaymentRefunds(razorpay, paymentId) {
         return { outcome: REFUND_LIST_OUTCOME.UNKNOWN, reason: "partial_refund_collection" };
     }
     const refunds = collection.items.filter((r) => r && typeof r.id === "string");
+    if (refunds.length !== collection.items.length || refunds.length >= 100)
+        return { outcome: REFUND_LIST_OUTCOME.UNKNOWN, reason: "unverified_refund_collection" };
     if (refunds.length === 0) return { outcome: REFUND_LIST_OUTCOME.NONE, refunds: [] };
     return { outcome: REFUND_LIST_OUTCOME.FOUND, refunds };
 }

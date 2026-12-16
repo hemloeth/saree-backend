@@ -1,18 +1,10 @@
 import crypto from "crypto";
 import OTP from "../models/otpModel.js";
-import User from "../models/userModal.js";
-import generateToken from "../utils/generateToken.js";
+import { Admin } from "../models/adminModel.js";
+import { getWhitelistedEmails, startSession, endSession } from "../services/adminSession.js";
 import { sendAdminOTPEmail } from "../services/emailService.js";
 import asyncHandler from "../utils/asyncHandler.js";
 import { safeCompare } from "../utils/security.js";
-
-// Helper to get whitelisted emails from environment
-const getWhitelistedEmails = () => {
-    return (process.env.ADMIN_EMAILS || "")
-        .split(",")
-        .map((e) => e.trim().toLowerCase())
-        .filter(Boolean);
-};
 
 const OTP_EXPIRY_MS = 5 * 60 * 1000; // 5 minutes
 const MAX_ATTEMPTS = 3;
@@ -82,7 +74,7 @@ export const sendAdminOTP = asyncHandler(async (req, res) => {
 
 /**
  * POST /api/admin-auth/verify-otp
- * Verifies OTP and signs a secure JWT token for valid admins
+ * Verifies OTP and starts a server-side session for valid admins
  */
 export const verifyAdminOTP = asyncHandler(async (req, res) => {
     const { email, otp } = req.body;
@@ -145,6 +137,7 @@ export const verifyAdminOTP = asyncHandler(async (req, res) => {
         _id: otpRecord._id,
         purpose: "admin_login",
         otp: hashedInput,
+        expiresAt: { $gt: new Date() },
     });
 
     if (!consumed) {
@@ -153,52 +146,18 @@ export const verifyAdminOTP = asyncHandler(async (req, res) => {
         });
     }
 
-    // Retrieve or auto-create the whitelisted admin account
-    let user = await User.findOne({ email: sanitizedEmail });
-
-    if (!user) {
-        user = await User.create({
-            name: sanitizedEmail.split("@")[0],
-            email: sanitizedEmail,
-            phone: "N/A",
-            role: "admin",
-        });
-        console.log(`[Admin Auth] Auto-created new whitelisted admin account: ${sanitizedEmail}`);
-    } else if (user.role !== "admin") {
-        user.role = "admin";
-        await user.save();
-        console.log(`[Admin Auth] Upgraded existing user to admin: ${sanitizedEmail}`);
-    }
-
-    // Sign session
-    const token = generateToken(user._id);
-
-    const secure = Boolean(
-        process.env.NODE_ENV === "production" ||
-        req.secure ||
-        req.headers?.["x-forwarded-proto"] === "https"
+    const admin = await Admin.findOneAndUpdate(
+        { email: sanitizedEmail },
+        { $setOnInsert: { name: sanitizedEmail.split("@")[0] } },
+        { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
     );
-    res.cookie("auth_token", token, {
-        httpOnly: true,
-        secure,
-        sameSite: secure ? "none" : "lax",
-        maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-    });
-
-    return res.status(200).json({
-        success: true,
-        message: "Authentication successful.",
-        token,
-        user: {
-            _id: user._id,
-            name: user.name,
-            email: user.email,
-            role: user.role,
-        },
-    });
+    if (!admin.enabled) return res.status(403).json({ message: "Access denied" });
+    const sessionId = await startSession(req, res, admin);
+    const { _id, name, email: address, role } = admin;
+    res.set("Cache-Control", "no-store").json({ success: true, sessionId, user: { _id, name, email: address, role } });
 });
 
-export default {
-    sendAdminOTP,
-    verifyAdminOTP,
-};
+export const logoutAdmin = asyncHandler(async (req, res) => {
+    await endSession(req, res);
+    res.json({ success: true });
+});

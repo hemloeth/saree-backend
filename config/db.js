@@ -5,6 +5,8 @@ const connectDB = async () => {
         // Disable buffering to prevent hanging if connection drops
         mongoose.set('bufferCommands', false);
         await mongoose.connect(process.env.MONGO_URI, {
+            // Bound simultaneous driver callbacks on smaller instances.
+            ...(/[?&]maxPoolSize=/i.test(process.env.MONGO_URI) ? {} : { maxPoolSize: 24 }),
             serverSelectionTimeoutMS: 5000, // Timeout after 5s instead of 30s
             socketTimeoutMS: 45000,
         });

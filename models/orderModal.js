@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+import { VALID_STORE_IDS, getStore } from "../config/stores.js";
 import mongoose from "mongoose";
 
 const orderItemSchema = new mongoose.Schema({
@@ -37,8 +39,7 @@ const orderSchema = new mongoose.Schema({
     storeId: {
         type: String,
         required: true,
-        enum: ["handloomer", "linen"],
-        default: "handloomer",
+        enum: VALID_STORE_IDS,
         index: true,
     },
     orderId: {
@@ -53,6 +54,7 @@ const orderSchema = new mongoose.Schema({
     },
     items: [orderItemSchema],
     shippingAddress: shippingAddressSchema,
+    notificationEmail: { type: String, trim: true, lowercase: true, immutable: true },
     payment: {
         method: {
             type: String,
@@ -128,7 +130,7 @@ const orderSchema = new mongoose.Schema({
     // Release runs through an atomic claim; failure keeps durable retry work
     // (retryable + nextAttemptAt) instead of excluding the order forever.
     reservation: {
-        state: { type: String, enum: ["held", "release_requested", "released", "return_pending", "return_restored"], default: "held" },
+        state: { type: String, enum: ["held", "release_requested", "released", "return_pending", "return_restored", "returned_no_restock"], default: "held" },
         releasedAt: Date,
         releaseReason: String,
         retryable: { type: Boolean, default: false },
@@ -143,6 +145,8 @@ const orderSchema = new mongoose.Schema({
     // Cancellation INTENT, kept separate from the courier OUTCOME — wanting to
     // cancel never proves the courier cancelled.
     cancellation: {
+        manualReview: { type: Boolean, default: false },
+        retryAuthorized: { type: Boolean, default: false },
         status: { type: String, enum: ["none", "requested", "completed"], default: "none" },
         requestedAt: Date,
         reason: String,
@@ -178,6 +182,7 @@ const orderSchema = new mongoose.Schema({
     returnInfo: {
         status: { type: String, enum: ["none", "expected", "confirmed"], default: "none" },
         confirmedAt: Date,
+        condition: { type: String, enum: ["intact","damaged","defective"] },
         stockRestored: { type: Boolean, default: false }, // exactly-once marker
     },
     // Idempotent checkout: the browser sends the same key for every retry of
@@ -274,8 +279,10 @@ orderSchema.pre("validate", async function () {
     if (!this.orderId) {
         const date = new Date();
         const dateStr = date.toISOString().slice(0, 10).replace(/-/g, "");
-        const random = Math.random().toString(36).substring(2, 6).toUpperCase();
-        this.orderId = `LS-${dateStr}-${random}`;
+        // The previous four-character suffix collided during same-day bursts.
+        // Keep the store and date prefix and leave every existing ID unchanged.
+        const random = randomBytes(8).toString("hex").toUpperCase();
+        this.orderId = `${getStore(this.storeId).orderPrefix}-${dateStr}-${random}`;
     }
 });
 
@@ -285,10 +292,27 @@ orderSchema.index({ storeId: 1, status: 1 });
 orderSchema.index({ storeId: 1, "shippingAddress.email": 1 });
 orderSchema.index({ user: 1, createdAt: -1 });
 orderSchema.index({ status: 1 });
-orderSchema.index({ "shiprocket.awbCode": 1 });
+// Both stores use one carrier account. One carrier reference can own only one order.
+export const carrierIndexes = ["awbCode", "orderId", "shipmentId"].map(field => {
+    const key = "shiprocket." + field;
+    const filter = field === "awbCode" ? { $type: "string", $gt: "" } : { $type: "number", $gt: 0 };
+    return { key: { [key]: 1 }, options: {
+        name: "unique_carrier_" + field, unique: true, partialFilterExpression: { [key]: filter },
+    } };
+});
+for (const { key, options } of carrierIndexes) orderSchema.index(key, options);
 orderSchema.index({ "shippingAddress.email": 1 });
 // Gateway webhook order lookups must be indexed (unique where meaningful)
-orderSchema.index({ "payment.razorpayOrderId": 1 });
+export const gatewayIndexes = ["razorpayOrderId", "razorpayPaymentId"].map(field => ({
+    key: { ["payment." + field]: 1 },
+    options: { name: "unique_" + field, unique: true, partialFilterExpression: { ["payment." + field]: { $type: "string" } } },
+}));
+gatewayIndexes.push({
+    key: { "refund.razorpayRefundId": 1 },
+    options: { name: "unique_gateway_refund", unique: true,
+        partialFilterExpression: { "refund.razorpayRefundId": { $type: "string", $gt: "" } } },
+});
+for (const { key, options } of gatewayIndexes) orderSchema.index(key, options);
 orderSchema.index({ "payment.status": 1, "payment.expiresAt": 1 });
 // Expired-but-unreleased recovery (payment failed while stock still held).
 orderSchema.index({ "payment.status": 1, "reservation.state": 1, "fulfillmentHold.active": 1 });

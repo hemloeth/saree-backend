@@ -1,3 +1,7 @@
+import { cardPage, sendPage } from "../services/cardPage.js";
+import { batchById } from "../utils/batchById.js";
+import { requestStoreId } from "../config/stores.js";
+import { ratingsFor } from "../services/storeRatings.js";
 import productModal from "../models/productModal.js";
 import {
     uploadImage,
@@ -133,6 +137,42 @@ const addProduct = async (req, res) => {
         });
     }
 };
+
+// Both stores share inventory. Only send the fields each one uses to build URLs.
+// Read one extra row instead of counting or skipping through the catalogue.
+export async function getSitemapProducts(req, res) {
+    const { after } = req.query;
+    if (after !== undefined && (typeof after !== "string" || !/^[a-f0-9]{24}$/.test(after))) {
+        return res.status(400).json({ success: false, message: "Invalid sitemap cursor" });
+    }
+    try {
+        const byId = requestStoreId(req) === "linen";
+        const fields = byId ? { _id: 1 } : { _id: 1, name: 1, sku: 1 };
+        const rows = await productModal.find(after ? { _id: { $gt: after } } : {}, fields)
+            .sort({ _id: 1 }).limit(1001).lean();
+        const more = rows.length > 1000;
+        if (more) rows.pop();
+        res.setHeader("Cache-Control", "no-store");
+        return res.json({
+            success: true,
+            items: byId ? rows.map(row => row._id) : rows.map(({ name, sku }) => ({ name, sku })),
+            next: more ? String(rows[rows.length - 1]._id) : null,
+        });
+    } catch (error) {
+        console.error("Sitemap product query failed", error);
+        return res.status(500).json({ success: false, message: "Catalogue unavailable" });
+    }
+}
+
+const cardReads = new Map();
+const detailById = batchById(ids => productModal.find({ _id: { $in: ids } }).lean());
+let counting;
+function catalogCount() {
+    // Only overlap equivalent counts. Inserts and deletes are visible on the next read.
+    counting ??= Promise.resolve(productModal.countDocuments({}).hint("_id_"))
+        .finally(() => { counting = undefined; });
+    return counting;
+}
 
 const getAllProducts = async (req, res) => {
     if (typeof res.setHeader === "function") {
@@ -279,6 +319,8 @@ const getAllProducts = async (req, res) => {
                 disclaimer: 0,
                 internationalNote: 0,
                 mainImageInfo: 0,
+                // Both storefront card mappers consume gallery URLs only.
+                ...(req.query.view === "cards" ? { "galleryImages._id": 0, "galleryImages.alt": 0 } : {}),
                 "galleryImages.title": 0,
                 "galleryImages.description": 0,
                 "galleryImages.caption": 0,
@@ -318,6 +360,9 @@ const getAllProducts = async (req, res) => {
             }
         }
 
+        // Keep pagination stable when several products share a timestamp or price.
+        sort._id = 1;
+
         // 6. Bounded Pagination: validated default 20, max 1000. limit=0 or "all" returns all without limit.
         const pageNum = Math.max(1, parseInt(page) || 1);
         let limitNum;
@@ -338,27 +383,42 @@ const getAllProducts = async (req, res) => {
             }
         }
 
-        let query = productModal.find(filter, projection).sort(sort).lean();
-        if (!isUnlimited) {
-            const skipNum = (pageNum - 1) * limitNum;
-            query = query.skip(skipNum).limit(limitNum);
-        }
-
-        const [products, totalProducts] = await Promise.all([
-            query,
-            productModal.countDocuments(filter)
-        ]);
-
-        res.status(200).json({
-            success: true,
-            products,
-            pagination: {
-                currentPage: isUnlimited ? 1 : pageNum,
-                totalPages: isUnlimited ? 1 : Math.max(1, Math.ceil(totalProducts / limitNum)),
-                totalProducts,
-                limit: isUnlimited ? totalProducts : limitNum
+        const load = async () => {
+            let query = productModal.find(filter, projection).sort(sort).lean();
+            if (!isUnlimited) {
+                const skipNum = (pageNum - 1) * limitNum;
+                query = query.skip(skipNum).limit(limitNum);
             }
-        });
+            const [products, totalProducts] = await Promise.all([
+                query,
+                andConditions.length ? productModal.countDocuments(filter) : catalogCount()
+            ]);
+            return {
+                success: true,
+                products: await ratingsFor(req, products),
+                pagination: {
+                    currentPage: isUnlimited ? 1 : pageNum,
+                    totalPages: isUnlimited ? 1 : Math.max(1, Math.ceil(totalProducts / limitNum)),
+                    totalProducts,
+                    limit: isUnlimited ? totalProducts : limitNum
+                }
+            };
+        };
+
+        // Keep concurrent loads and encoded page entries scoped to one store.
+        if (req.query.view === "cards" && fullData !== "true" && !isUnlimited &&
+            !andConditions.length && typeof res.type === "function") {
+            const key = JSON.stringify([requestStoreId(req), sort, pageNum, limitNum]);
+            let pending = cardReads.get(key);
+            if (!pending && cardReads.size < 64) {
+                pending = load().then(data => cardPage(key, data)).finally(() => cardReads.delete(key));
+                cardReads.set(key, pending);
+            }
+            if (pending) {
+                return await sendPage(req, res, await pending);
+            }
+        }
+        return res.status(200).json(await load());
     } catch (error) {
         console.error(error);
         res.status(500).json({
@@ -374,7 +434,9 @@ const getProductById = async (req, res) => {
     }
     try {
         const { id } = req.params;
-        const product = await productModal.findById(id).lean();
+        const product = /^[a-fA-F0-9]{24}$/.test(id)
+            ? await detailById(id.toLowerCase())
+            : await productModal.findById(id).lean();
         if (!product) {
             return res.status(404).json({
                 success: false,
@@ -383,7 +445,7 @@ const getProductById = async (req, res) => {
         }
         res.status(200).json({
             success: true,
-            product,
+            product: (await ratingsFor(req, [product]))[0],
         });
     } catch (error) {
         console.error(error);
@@ -401,7 +463,8 @@ const getProductBySku = async (req, res) => {
     try {
         const sku = decodeURIComponent(req.params.sku);
         // Escape the SKU so a path param can't inject a regex / ReDoS pattern.
-        const product = await productModal.findOne({ sku: { $regex: new RegExp(`^${escapeRegex(sku)}$`, 'i') } }).lean();
+        const product = await productModal.findOne({ sku }).lean() ??
+            await productModal.findOne({ sku: { $regex: new RegExp(`^${escapeRegex(sku)}$`, 'i') } }).lean();
         if (!product) {
             return res.status(404).json({
                 success: false,
@@ -410,7 +473,7 @@ const getProductBySku = async (req, res) => {
         }
         res.status(200).json({
             success: true,
-            product,
+            product: (await ratingsFor(req, [product]))[0],
         });
     } catch (error) {
         console.error(error);
@@ -935,26 +998,41 @@ const quickUpdateProduct = async (req, res) => {
     }
 };
 
+// Canonical Handloomer URLs preserve SKU case. The unique SKU index serves
+// the normal path. Keep case-insensitive matching for old inbound links.
+async function productForSlug(slug) {
+    const parts = slug.split("-");
+    const candidates = [slug];
+    for (let n = 1; n < parts.length && n <= 6; n++) {
+        candidates.push(parts.slice(-n).join("-"));
+    }
+    const matches = await productModal.find({ sku: { $in: candidates } }).lean();
+    // Avoid selecting "42" when the requested URL belongs to "COT-42".
+    const canonical = matches.find(({ name, sku }) => {
+        const base = (name || "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+        return base + "-" + sku.trim() === slug;
+    });
+    if (canonical) return canonical;
+    const bySku = new Map(matches.map(row => [row.sku, row]));
+    for (const key of candidates) {
+        if (bySku.has(key)) return bySku.get(key);
+    }
+    const patterns = candidates.map(key => new RegExp("^" + escapeRegex(key) + "$", "i"));
+    const legacy = await productModal.find({ sku: { $in: patterns } }).limit(32).lean();
+    for (const pattern of patterns) {
+        const match = legacy.find(row => pattern.test(row.sku));
+        if (match) return match;
+    }
+    return null;
+}
+
 const getProductBySlug = async (req, res) => {
     if (typeof res.setHeader === "function") {
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     }
     try {
         const rawSlug = decodeURIComponent(req.params.slug || "").trim();
-        let product = null;
-
-        // 1. Direct SKU match (e.g. if slug is the SKU)
-        product = await productModal.findOne({ sku: new RegExp(`^${escapeRegex(rawSlug)}$`, 'i') }).lean();
-
-        // 2. Try candidate SKU suffixes if slug contains hyphens
-        if (!product && rawSlug.includes('-')) {
-            const parts = rawSlug.split('-');
-            for (let segs = 1; segs < parts.length && segs <= 6; segs++) {
-                const candidateSku = parts.slice(parts.length - segs).join('-');
-                product = await productModal.findOne({ sku: new RegExp(`^${escapeRegex(candidateSku)}$`, 'i') }).lean();
-                if (product) break;
-            }
-        }
+        let product = await productForSlug(rawSlug);
 
         // 3. Fallback: match by name dash pattern (legacy URLs)
         if (!product) {
@@ -971,7 +1049,7 @@ const getProductBySlug = async (req, res) => {
 
         res.status(200).json({
             success: true,
-            product,
+            product: (await ratingsFor(req, [product]))[0],
         });
     } catch (error) {
         console.error("getProductBySlug error:", error);
@@ -1176,7 +1254,8 @@ const getRecommendations = async (req, res) => {
         res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     }
     try {
-        const current = await productModal.findById(req.params.productId).lean();
+        const current = await productModal.findById(req.params.productId)
+            .select("productCollection category material color price").lean();
         if (!current) {
             return res.status(404).json({ success: false, message: "Product not found" });
         }
@@ -1220,8 +1299,9 @@ const getRecommendations = async (req, res) => {
             if (picked.length >= want) break;
             const docs = await productModal.find({ ...q, _id: { $nin: [...seen] } })
                 .sort({ createdAt: -1 })
-                .limit(want)
-                .select("_id name sku category productCollection material color price regularPrice stock mainImage galleryImages isNewArrival isOnSale averageRating numReviews")
+                .limit(want - picked.length)
+                .select("_id name sku category price regularPrice stock mainImage galleryImages isNewArrival isOnSale")
+                .slice("galleryImages", 1)
                 .lean();
             for (const d of docs) {
                 const id = String(d._id);
@@ -1258,7 +1338,7 @@ const getRecommendations = async (req, res) => {
                 isOnSale: Boolean(d.isOnSale),
             };
         });
-        res.status(200).json({ success: true, products: cards, nextCursor, hasMore });
+        res.status(200).json({ success: true, products: await ratingsFor(req, cards), nextCursor, hasMore });
     } catch (error) {
         console.error(error);
         res.status(500).json({ success: false, message: "Internal server error: " + (error.message || error) });
@@ -1280,7 +1360,7 @@ const getProductCardsByIds = async (req, res) => {
             averageRating: d.averageRating || 0, numReviews: d.numReviews || 0,
             isNewArrival: Boolean(d.isNewArrival), isOnSale: Boolean(d.isOnSale),
         }));
-        res.status(200).json({ success: true, products });
+        res.status(200).json({ success: true, products: await ratingsFor(req, products) });
     } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 };
 

@@ -1,3 +1,5 @@
+import { isValidStoreId, VALID_STORE_IDS } from "../config/stores.js";
+import AppError from "../utils/AppError.js";
 /**
  * ORDER LIFECYCLE SERVICE — explicit state transitions for five SEPARATE
  * dimensions. Controllers, webhooks, the browser-verification path, admin
@@ -213,10 +215,8 @@ export async function expirePendingPayment(orderId) {
  * Release held inventory + coupon claim for a PRE-DISPATCH order — at most once,
  * atomically, ONLY when the order is genuinely eligible.
  *
- * ELIGIBILITY (rechecked INSIDE the transaction, not just from a stale read):
- *   reservation.state ∈ {held, release_requested}      (pre-dispatch, not yet released)
- *   AND ( payment.status ∈ {pending, failed, refunded}  (unpaid / expired / money back)
- *         OR cancellation.status ∈ {requested, completed} )
+ * Only pre-dispatch reservations with verified courier stop/no shipment or
+ * expired online payments are released. Recheck these conditions on write.
  * A PAID, NON-CANCELLED order is NEVER released — this closes the race where an
  * expiry worker marked payment `failed`, a late capture flipped it to `paid`, and
  * a separate release then restored stock for an order that must still ship.
@@ -228,6 +228,31 @@ export async function expirePendingPayment(orderId) {
  * recovery keeps trying — it is never "marked failed and excluded forever".
  * @returns {Object} { released: boolean, retryable: boolean, reason?: string }
  */
+async function restoreCouponClaim(order, session) {
+    if (!order.pricing?.couponCode || !order.user) return;
+    const coupon = await Coupon.findOne({
+        code: order.pricing.couponCode, storeId: { $in: [null, order.storeId] }, usedBy: order.user,
+    }).session(session);
+    if (!coupon) return;
+    const idx = coupon.usedBy.findIndex(uid => String(uid) === String(order.user));
+    if (idx < 0) return;
+    coupon.usedBy.splice(idx, 1);
+    coupon.usedCount = clampNonNeg(coupon.usedCount - 1);
+    await coupon.save({ session });
+}
+
+async function restoreOrderItems(order, session) {
+    if (!order.items?.length || order.items.some(item => !item.productId ||
+        !Number.isSafeInteger(item.quantity) || item.quantity < 1)) {
+        throw new AppError("Review missing reservation items before restoring stock.", 409);
+    }
+    const ops = order.items.map(item => ({ updateOne: {
+        filter: { _id: item.productId }, update: { $inc: { stock: item.quantity } },
+    } }));
+    const result = await Product.bulkWrite(ops, { session });
+    if (result.matchedCount !== ops.length) throw new AppError("Inventory item missing. Restoration rolled back.", 409);
+}
+
 export async function releaseReservation(orderId, { reason = "order-failed" } = {}) {
     let order;
     try {
@@ -246,9 +271,20 @@ export async function releaseReservation(orderId, { reason = "order-failed" } = 
         return { released: false, retryable: false, reason: "dispatched_awaiting_return" };
     }
 
-    const isEligible = (o) =>
-        ["pending", "failed", "refunded"].includes(o?.payment?.status) ||
-        ["requested", "completed"].includes(o?.cancellation?.status);
+    const isEligible = o => isValidStoreId(o?.storeId) && (
+        ["requested", "completed"].includes(o.cancellation?.status)
+            ? ["confirmed", "not_needed"].includes(o.cancellation.courierOutcome)
+            : o.payment?.method !== "cod" && ["failed", "refunded"].includes(o.payment?.status));
+    const eligibleFilter = {
+        storeId: order.storeId,
+        status: { $nin: ["shipped","in_transit","out_for_delivery","delivered","returned"] },
+        $or: [
+            { "cancellation.status": { $in: ["none", null] }, "payment.method": { $ne: "cod" },
+              "payment.status": { $in: ["failed","refunded"] } },
+            { "cancellation.status": { $in: ["requested","completed"] },
+              "cancellation.courierOutcome": { $in: ["confirmed","not_needed"] } },
+        ],
+    };
 
     // Fast-path eligibility so a queued retry of an unpaid expiry does not even
     // open a transaction once the order has become an active paid fulfillment.
@@ -268,30 +304,16 @@ export async function releaseReservation(orderId, { reason = "order-failed" } = 
                 {
                     _id: orderId,
                     "reservation.state": { $in: ["held", "release_requested"] },
-                    $or: [
-                        { "payment.status": { $in: ["pending", "failed", "refunded"] } },
-                        { "cancellation.status": { $in: ["requested", "completed"] } },
-                    ],
+                    ...eligibleFilter,
                 },
                 { $set: { "reservation.state": "release_requested", "reservation.releaseReason": reason, "reservation.retryable": false, resourcesReleased: false } },
                 { returnDocument: 'after', session }
             );
             if (!claimed) return { kind: "no_claim" };
 
-            const increments = (claimed.items || [])
-                .filter((it) => it.productId)
-                .map((it) => ({ updateOne: { filter: { _id: it.productId }, update: { $inc: { stock: it.quantity } } } }));
-            if (increments.length) await Product.bulkWrite(increments, { session });
+            await restoreOrderItems(claimed, session);
 
-            if (claimed.pricing?.couponCode) {
-                const coupon = await Coupon.findOne({ code: claimed.pricing.couponCode }).session(session);
-                if (coupon) {
-                    const idx = coupon.usedBy.findIndex((uid) => uid.toString() === claimed.user?.toString());
-                    if (idx !== -1) coupon.usedBy.splice(idx, 1);
-                    coupon.usedCount = clampNonNeg(coupon.usedCount - 1);
-                    await coupon.save({ session });
-                }
-            }
+            await restoreCouponClaim(claimed, session);
 
             await Order.updateOne(
                 { _id: orderId, "reservation.state": "release_requested" },
@@ -304,7 +326,7 @@ export async function releaseReservation(orderId, { reason = "order-failed" } = 
         if (outcome?.kind === "released") return { released: true, retryable: false };
 
         // no_claim: classify WHY after the (aborted) transaction using fresh state.
-        const fresh = await Order.findById(orderId).select("payment.status cancellation.status reservation.state reservation.retryable").lean();
+        const fresh = await Order.findById(orderId).select("storeId payment.method payment.status cancellation.status cancellation.courierOutcome reservation.state reservation.retryable").lean();
         if (fresh?.reservation?.state === "released" || fresh?.reservation?.state === "return_restored") {
             return { released: false, retryable: false, reason: "already_released" };
         }
@@ -325,10 +347,7 @@ export async function releaseReservation(orderId, { reason = "order-failed" } = 
             {
                 _id: orderId,
                 "reservation.state": { $in: ["held", "release_requested"] },
-                $or: [
-                    { "payment.status": { $in: ["pending", "failed", "refunded"] } },
-                    { "cancellation.status": { $in: ["requested", "completed"] } },
-                ],
+                ...eligibleFilter,
             },
             {
                 $set: {
@@ -345,7 +364,7 @@ export async function releaseReservation(orderId, { reason = "order-failed" } = 
 
         if (!recoveryUpdate || recoveryUpdate.modifiedCount !== 1) {
             // Conditional update did not match: re-read and classify current business state
-            const fresh = await Order.findById(orderId).select("payment.status cancellation.status reservation.state").lean();
+            const fresh = await Order.findById(orderId).select("storeId payment.method payment.status cancellation.status cancellation.courierOutcome reservation.state").lean();
             const freshState = fresh?.reservation?.state;
             if (freshState === "released" || freshState === "return_restored") {
                 return { released: false, retryable: false, reason: "already_released" };
@@ -384,49 +403,46 @@ export async function markDispatched(orderId, { session } = {}) {
  * resourcesReleased in memory.
  * @returns {boolean} true if this call performed the one-time restoration.
  */
-export async function confirmPhysicalReturn(orderId, { description = "Physical return confirmed", session: passedSession } = {}) {
+export async function confirmPhysicalReturn(orderId, { description = "Physical return confirmed", restock = true, condition = "intact", storeId, session: passedSession } = {}) {
     const runInSession = async (session) => {
         const order = await Order.findById(orderId).session(session);
         if (!order) return { success: false, reason: "not_found" };
 
-        if (order.returnInfo?.stockRestored || order.reservation?.state === "return_restored" || order.reservation?.state === "released") {
-            return { success: true, alreadyRestored: true };
+        if (!isValidStoreId(order.storeId) || (storeId && order.storeId !== storeId))
+            throw new AppError("Order store mismatch.", 409);
+        if (order.returnInfo?.status === "confirmed" || order.returnInfo?.stockRestored ||
+            order.reservation?.state === "return_restored") {
+            return { success: true, alreadyConfirmed: true, alreadyRestored: !!order.returnInfo?.stockRestored };
         }
-
-        // Atomic exactly-once claim on the return marker.
+        if (order.reservation?.state !== "return_pending" || order.resourcesReleased ||
+            !["shipped","in_transit","out_for_delivery","delivered","cancelled"].includes(order.status))
+            throw new AppError("Only a dispatched parcel can be confirmed as returned.", 409);
+        if (!["intact","damaged","defective"].includes(condition) || typeof restock !== "boolean")
+            throw new AppError("Check the return condition and restock choice.", 400);
+        const restore = restock && condition === "intact";
+        // The first physical inspection is final, including damaged and no-restock decisions.
         const claimed = await Order.findOneAndUpdate(
-            { _id: orderId, "returnInfo.stockRestored": { $ne: true } },
+            { _id: orderId, storeId: order.storeId, "reservation.state": "return_pending",
+              "returnInfo.status": { $ne: "confirmed" }, "returnInfo.stockRestored": { $ne: true } },
             {
                 $set: {
                     "returnInfo.status": "confirmed",
                     "returnInfo.confirmedAt": new Date(),
-                    "returnInfo.stockRestored": true,
-                    "reservation.state": "return_restored",
-                    "reservation.releasedAt": new Date(),
-                    resourcesReleased: true,
-                    resourcesReleasedAt: new Date(),
+                    status: "returned", "returnInfo.condition": condition, "returnInfo.stockRestored": restore,
+                    ...(restore ? { "reservation.state": "return_restored", "reservation.releasedAt": new Date(),
+                        resourcesReleased: true, resourcesReleasedAt: new Date() } : { "reservation.state": "returned_no_restock" }),
                 },
-                $push: { timeline: { status: "Returned — Stock Restored", description, date: new Date() } },
+                $push: { timeline: { status: restore ? "Returned - Stock Restored" : "Returned - No Restock", description, date: new Date() } },
             },
             { returnDocument: 'after', session }
         );
-        if (!claimed) return { success: true, alreadyRestored: true };
+        if (!claimed) throw new AppError("Return changed. Refresh the order.", 409);
+        if (!restore) return { success: true, alreadyConfirmed: false, alreadyRestored: false };
 
-        const increments = (claimed.items || [])
-            .filter((it) => it.productId)
-            .map((it) => ({ updateOne: { filter: { _id: it.productId }, update: { $inc: { stock: it.quantity } } } }));
-        if (increments.length) await Product.bulkWrite(increments, { session });
+        await restoreOrderItems(claimed, session);
 
         // The coupon claim of THIS order is also handed back once.
-        if (claimed.pricing?.couponCode) {
-            const coupon = await Coupon.findOne({ code: claimed.pricing.couponCode }).session(session);
-            if (coupon) {
-                const idx = coupon.usedBy.findIndex((uid) => uid.toString() === claimed.user?.toString());
-                if (idx !== -1) coupon.usedBy.splice(idx, 1);
-                coupon.usedCount = clampNonNeg(coupon.usedCount - 1);
-                await coupon.save({ session });
-            }
-        }
+        await restoreCouponClaim(claimed, session);
         return { success: true, alreadyRestored: false };
     };
 
@@ -445,10 +461,13 @@ export async function confirmPhysicalReturn(orderId, { description = "Physical r
 // 3. CANCELLATION STATE (intent ≠ courier proof ≠ refund/restock)
 // ===========================================================================
 
-export async function requestCancellation(orderId, { reason = "Order cancelled" } = {}) {
+export async function requestCancellation(orderId, { reason = "Order cancelled", scope = {}, actor = "system" } = {}) {
     const claimed = await Order.findOneAndUpdate(
-        { _id: orderId, "cancellation.status": { $in: ["none", null] } },
-        { $set: { "cancellation.status": "requested", "cancellation.requestedAt": new Date(), "cancellation.reason": reason }, $push: { timeline: { status: "Cancellation Requested", description: reason, date: new Date() } } },
+        { _id: orderId, storeId: { $in: VALID_STORE_IDS }, ...scope, "cancellation.status": { $in: ["none", null] },
+          status: { $in: ["placed","confirmed","processing"] }, "reservation.state": "held",
+          "returnInfo.status": { $ne: "confirmed" } },
+        { $set: { "cancellation.status": "requested", "cancellation.requestedAt": new Date(), "cancellation.reason": reason,
+            "cancellation.requestedBy": actor, "cancellation.attempts": 1, "cancellation.nextAttemptAt": new Date(Date.now()+90000) }, $push: { timeline: { status: "Cancellation Requested", description: reason, date: new Date() } } },
         { returnDocument: 'after' }
     );
     return claimed; // null → already requested/completed (idempotent)
@@ -463,11 +482,16 @@ export async function recordCourierOutcome(orderId, outcome /* confirmed|uncerta
 }
 
 export async function completeCancellation(orderId) {
-    const res = await Order.findOneAndUpdate(
-        { _id: orderId, "cancellation.status": "requested" },
-        { $set: { "cancellation.status": "completed", "cancellation.resolvedAt": new Date(), status: "cancelled" }, returnDocument: 'after' }
-    );
-    return res;
+    return withTransaction(async session => {
+        const res = await Order.findOneAndUpdate({
+            _id: orderId, storeId: { $in: VALID_STORE_IDS }, "cancellation.status": "requested",
+            "cancellation.courierOutcome": { $in: ["confirmed","not_needed"] },
+            "reservation.state": { $in: ["released","release_requested"] },
+        }, { $set: { "cancellation.status": "completed", "cancellation.resolvedAt": new Date(),
+            "cancellation.nextAttemptAt": null, "fulfillmentHold.active": false, status: "cancelled" } }, { returnDocument: "after", session });
+        if (res) await enqueueShippingEmail(orderId, "cancelled", {session});
+        return res;
+    });
 }
 
 // ===========================================================================
@@ -480,21 +504,30 @@ export async function completeCancellation(orderId) {
  * paise + a claim token, or null when not claimable (nothing captured, already
  * fully refunded, or another action holds the lease).
  */
-export async function claimRefundIntent(orderId, { leaseOwner = WORKER_ID, leaseMs = 30000 } = {}) {
+export async function claimRefundIntent(orderId, { leaseOwner = crypto.randomUUID(), leaseMs = 30000, expected } = {}) {
     const order = await Order.findById(orderId);
     if (!order || order.payment?.status !== "paid" || !order.payment.razorpayPaymentId) return null;
 
     const captured = order.payment.amountPaid > 0 ? order.payment.amountPaid : Math.round(Number(order.pricing.total) * 100);
     const refundable = captured - clampNonNeg(order.payment.refundedAmount);
-    if (refundable <= 0) return null;
+    if (!isValidStoreId(order.storeId) || order.payment.method === "cod" || !Number.isSafeInteger(refundable) ||
+        refundable <= 0 || !expected || expected.storeId !== order.storeId ||
+        expected.paymentId !== order.payment.razorpayPaymentId || expected.gatewayOrder !== order.payment.razorpayOrderId ||
+        expected.amount !== refundable) return null;
 
     const now = new Date();
-    // Claim only when there is no live pending/processed refund and no unexpired lease.
+    // An expired lease only permits reconciliation. Initiation needs a new or failed intent.
     const claimed = await Order.findOneAndUpdate(
         {
             _id: orderId,
             "payment.status": "paid",
-            $or: [{ "refund.status": null }, { "refund.status": "failed" }, { "refund.status": "unknown" }, { "refund.leaseExpiresAt": { $lt: now } }],
+            storeId: order.storeId, "refund.finalized": { $ne: true },
+            "payment.razorpayPaymentId": expected.paymentId, "payment.razorpayOrderId": expected.gatewayOrder,
+            "payment.amountPaid": captured, "payment.refundedAmount": order.payment.refundedAmount || 0,
+            "refund.status": { $in: [null, "failed"] },
+            "refund.razorpayRefundId": order.refund?.razorpayRefundId ?? null,
+            $or: [{ "cancellation.status": { $ne: "requested" } },
+                { "cancellation.courierOutcome": { $in: ["confirmed","not_needed"] } }],
         },
         {
             $set: {
@@ -502,7 +535,8 @@ export async function claimRefundIntent(orderId, { leaseOwner = WORKER_ID, lease
                 "refund.requestedAmountPaise": refundable,
                 "refund.leaseOwner": leaseOwner,
                 "refund.leaseExpiresAt": new Date(now.getTime() + leaseMs),
-                "refund.nextAttemptAt": now,
+                "refund.nextAttemptAt": new Date(now.getTime() + leaseMs),
+                "refund.razorpayRefundId": null, "refund.amountPaise": null, "refund.verifiedAt": null,
                 "refund.attempts": (order.refund?.attempts || 0) + 1,
             },
         },
@@ -522,7 +556,7 @@ export async function recordRefundInitiation(orderId, { refundId, gatewayStatus,
     };
     if (set["refund.status"] === "processed") set["refund.verifiedAt"] = new Date();
     const res = await Order.updateOne(
-        { _id: orderId, "refund.leaseOwner": leaseOwner, "refund.status": "requested" },
+        { _id: orderId, "refund.leaseOwner": leaseOwner, "refund.status": "requested", "refund.requestedAmountPaise": amountPaise, "refund.razorpayRefundId": null },
         { $set: set, $push: { timeline: { status: "Refund " + set["refund.status"], description: `Refund ${refundId} → ${gatewayStatus}`, date: new Date() } } }
     );
     return res.modifiedCount === 1;
@@ -542,20 +576,21 @@ export async function recordRefundInitiation(orderId, { refundId, gatewayStatus,
  *   ("processed" | "failed"). pending/unknown returns false and leaves the row
  *   for periodic reconciliation — it is NEVER treated as final.
  */
-export async function finalizeRefundState(orderId, { providerStatus, leaseOwner = WORKER_ID } = {}) {
+export async function finalizeRefundState(orderId, { providerStatus, refundId, paymentId, amountPaise, storeId } = {}) {
+    if (!refundId || !paymentId || !isValidStoreId(storeId) || !Number.isSafeInteger(amountPaise) || amountPaise < 1) return false;
+    const verification = { _id: orderId, storeId, "payment.razorpayPaymentId": paymentId, "payment.status": "paid",
+        "payment.method": { $ne: "cod" }, "refund.razorpayRefundId": refundId, "refund.amountPaise": amountPaise,
+        "refund.finalized": { $ne: true } };
     if (providerStatus === "processed") {
         return withTransaction(async (session) => {
             // Read the authoritative refund/payment figures inside the txn.
-            const order = await Order.findOne({
-                _id: orderId,
-                "refund.razorpayRefundId": { $exists: true, $ne: null },
-                "refund.finalized": { $ne: true },
-            }).session(session);
+            const order = await Order.findOne(verification).session(session);
             if (!order) return false;
 
             const refundAmount = clampNonNeg(order.refund.amountPaise || order.refund.requestedAmountPaise || 0);
             const captured = order.payment.amountPaid > 0 ? order.payment.amountPaid : Math.round(Number(order.pricing.total) * 100);
             const applied = clampNonNeg(order.payment.refundedAmount) + refundAmount;
+            if (applied > captured || !Number.isSafeInteger(applied) || !order.payment.amountPaid) return false;
 
             const set = {
                 "refund.status": "processed",
@@ -577,6 +612,15 @@ export async function finalizeRefundState(orderId, { providerStatus, leaseOwner 
                 },
                 { session }
             );
+            if (res.modifiedCount === 1 && refundAmount > 0) {
+                const refundId = order.refund.razorpayRefundId;
+                await EmailJob.updateOne(
+                    { dedupeKey: "refund:" + order._id + ":" + refundId },
+                    { $setOnInsert: { kind: "refund_processed", order: order._id, refundId,
+                        refundAmountPaise: refundAmount, state: "queued", nextAttemptAt: new Date() } },
+                    { upsert: true, session }
+                );
+            }
             return res.modifiedCount === 1;
         });
     }
@@ -584,7 +628,7 @@ export async function finalizeRefundState(orderId, { providerStatus, leaseOwner 
         // A failed refund is not final accounting — keep the row retryable from
         // admin; only clear OUR lease, never another worker's newer attempt.
         const res = await Order.updateOne(
-            { _id: orderId, "refund.leaseOwner": leaseOwner, "refund.finalized": { $ne: true } },
+            verification,
             { $set: { "refund.status": "failed", "refund.leaseOwner": null, "refund.leaseExpiresAt": null }, $push: { timeline: { status: "Refund Failed", description: "Gateway reported the refund failed — retry from admin.", date: new Date() } } }
         );
         return res.modifiedCount === 1;
@@ -598,7 +642,9 @@ export async function finalizeRefundState(orderId, { providerStatus, leaseOwner 
  * finalization so a processed orphan actually updates the totals — the previous
  * bug called finalizeRefundState with no providerStatus, so nothing ever applied.
  */
-export async function adoptGatewayRefund(orderId, { refundId, amountPaise, gatewayStatus, currency, paymentId, createdAt }) {
+export async function adoptGatewayRefund(orderId, { refundId, amountPaise, gatewayStatus, currency, paymentId, createdAt, storeId }) {
+    if (!refundId || !paymentId || !isValidStoreId(storeId) || currency !== "INR" ||
+        !Number.isSafeInteger(amountPaise) || amountPaise <= 0) return null;
     const set = {
         "refund.razorpayRefundId": refundId,
         "refund.amountPaise": amountPaise,
@@ -607,14 +653,15 @@ export async function adoptGatewayRefund(orderId, { refundId, amountPaise, gatew
         "refund.leaseOwner": null,
         "refund.leaseExpiresAt": null,
     };
-    // Bind adoption to the specific payment when we know it — never adopt an
-    // unrelated earlier refund. This guard is advisory (recovery re-verifies).
-    const filter = { _id: orderId, "refund.finalized": { $ne: true } };
-    if (paymentId) filter["payment.razorpayPaymentId"] = paymentId;
-    await Order.updateOne(filter, { $set: set, $push: { timeline: { status: "Refund Reconciled", description: `Recovered gateway refund ${refundId} after an uncertain initiation.`, date: new Date() } } });
-    // Finalize from the ACTUAL gateway status. processed-but-unfinalized rows
-    // are also picked up by the sweeper if this call crashes first.
-    if (gatewayStatus === "processed") await finalizeRefundState(orderId, { providerStatus: "processed" });
+    const saved = await Order.updateOne({
+        _id: orderId, storeId, "payment.razorpayPaymentId": paymentId,
+        "payment.status": "paid", "refund.finalized": { $ne: true },
+        "refund.razorpayRefundId": null, "refund.status": { $in: [null,"requested","unknown","pending"] },
+    }, { $set: set, $push: { timeline: { status: "Refund Reconciled", description: "Existing gateway refund verified", date: new Date() } } });
+    if (!saved.modifiedCount) return null;
+    if (gatewayStatus === "processed") await finalizeRefundState(orderId, {
+        providerStatus: "processed", refundId, paymentId, storeId, amountPaise,
+    });
     return set;
 }
 
@@ -626,13 +673,24 @@ export async function adoptGatewayRefund(orderId, { refundId, amountPaise, gatew
  * Fire an immediate background sweep to deliver queued emails without waiting for the cron sweeper.
  * Uses dynamic import and setImmediate to ensure current DB transaction commits first and avoid ESM cycles.
  */
+let sweepActive = false;
+let requested = false;
 export function triggerImmediateEmailSweep() {
+    requested = true;
+    if (sweepActive) return;
+    sweepActive = true;
     setImmediate(async () => {
         try {
             const { runEmailSweep } = await import("./emailWorker.js");
-            await runEmailSweep(20);
+            do {
+                requested = false;
+                const result = await runEmailSweep(20);
+                if (result.processed === 20) requested = true;
+            } while (requested);
         } catch (err) {
             console.error("[Email] Immediate email sweep error:", err.message);
+        } finally {
+            sweepActive = false;
         }
     });
 }
@@ -654,7 +712,7 @@ export async function enqueueEmails(order, session) {
 export async function enqueueShippingEmail(orderId, status, { session } = {}) {
     const res = await EmailJob.updateOne(
         { dedupeKey: `ship:${orderId}:${status}` },
-        { $setOnInsert: { kind: "shipping_update", order: orderId, statusParam: status, state: "queued", nextAttemptAt: new Date() } },
+        { $setOnInsert: { kind: status === "cancelled" ? "order_cancelled" : "shipping_update", order: orderId, statusParam: status, state: "queued", nextAttemptAt: new Date() } },
         { upsert: true, session }
     );
     if (!session) {
@@ -672,7 +730,6 @@ export async function enqueueOrderEmails(orderId) {
     const order = await Order.findById(orderId);
     if (!order) return false;
     await enqueueEmails(order, null);
-    triggerImmediateEmailSweep();
     return true;
 }
 

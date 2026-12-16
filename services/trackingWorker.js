@@ -7,7 +7,8 @@
 import Order from "../models/orderModal.js";
 import shiprocket from "./shiprocket.js";
 import { mapShipmentStatus } from "./shiprocketTracking.js";
-import { syncOrderFromShipment } from "../controllers/orderController.js";
+import { VALID_STORE_IDS } from "../config/stores.js";
+import { commitTracking } from "../controllers/orderController.js";
 
 const DEFAULT_POLL_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
 export const TRACKING_POLL_INTERVAL_MS = Number(process.env.TRACKING_POLL_INTERVAL_MS || DEFAULT_POLL_INTERVAL_MS);
@@ -25,6 +26,9 @@ export function computeTrackingBackoff(attempts = 1, baseDate = new Date()) {
 export function buildTrackingWorkerQuery(now = new Date()) {
     const targetDate = now instanceof Date ? now : (now ? new Date(now) : new Date());
     return {
+        storeId: { $in: VALID_STORE_IDS },
+        "fulfillment.stage": { $ne: "manual_review" },
+        $or: [{ "payment.method": "cod" }, { "payment.status": "paid" }],
         status: { $in: ["processing", "shipped", "in_transit", "out_for_delivery", "confirmed"] },
         "cancellation.status": { $nin: ["requested", "completed"] },
         "fulfillmentHold.active": { $ne: true },
@@ -85,6 +89,7 @@ export function buildCanonicalTrackingFromDetail(detail, fallbackShipmentId = nu
         etd: detail.etd || null,
         awb: detail.awb || null,
         shipmentId: detail.shipmentId || fallbackShipmentId || null,
+        ...(detail.shiprocketOrderId != null ? { shiprocketOrderId: detail.shiprocketOrderId } : {}),
         courierName: detail.courier || null,
         rawStatus: detail.statusCode ?? detail.status ?? null,
         shipmentStatus: detail.status || null,
@@ -96,7 +101,7 @@ export function buildCanonicalTrackingFromDetail(detail, fallbackShipmentId = nu
 }
 
 export async function runTrackingSweep(batchLimit = 15, options = {}) {
-    const syncFn = options.syncOrderFromShipment || syncOrderFromShipment;
+    const syncFn = options.syncOrderFromShipment || commitTracking;
     const now = options.now instanceof Date ? options.now : (options.now ? new Date(options.now) : new Date());
     const pollIntervalMs = Number(options.pollIntervalMs || process.env.TRACKING_POLL_INTERVAL_MS || DEFAULT_POLL_INTERVAL_MS);
     const computeBackoff = options.computeBackoff || computeTrackingBackoff;
@@ -116,7 +121,7 @@ export async function runTrackingSweep(batchLimit = 15, options = {}) {
             } else if (order.shiprocket?.shipmentId) {
                 const detail = await shiprocket.getShipmentDetail(order.shiprocket.shipmentId);
                 if (detail) {
-                    tracking = buildCanonicalTrackingFromDetail(detail, order.shiprocket.shipmentId);
+                    tracking = buildCanonicalTrackingFromDetail(detail);
                 }
             } else if (order.shiprocket?.orderId) {
                 tracking = await shiprocket.trackByShiprocketOrderId(order.shiprocket.orderId);
@@ -126,7 +131,8 @@ export async function runTrackingSweep(batchLimit = 15, options = {}) {
                 throw new Error(`Shiprocket tracking not found for ${order.orderId || order._id}`);
             }
 
-            await syncFn(order, tracking);
+            const applied = await syncFn(order, tracking);
+            if (applied !== null) synced++;
 
             order.delivery = order.delivery || {};
             order.delivery.lastTrackingAttemptAt = attemptTime;
@@ -150,7 +156,6 @@ export async function runTrackingSweep(batchLimit = 15, options = {}) {
                 );
             }
 
-            synced++;
         } catch (err) {
             console.error(`[TrackingWorker] Failed to sync tracking for ${order.orderId || order._id}:`, err.message);
 

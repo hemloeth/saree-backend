@@ -1,3 +1,5 @@
+import { checkPassword } from "../services/loginPasswords.js";
+import { customerCookieName, requestStoreId } from "../config/stores.js";
 import User from "../models/userModal.js"
 import generateToken from "../utils/generateToken.js"
 import bcrypt from "bcryptjs"
@@ -28,7 +30,7 @@ const hashOtp = (otp) => crypto.createHash("sha256").update(otp).digest("hex");
 // ~15 guesses) and against plaintext OTP leaking on a DB read breach.
 const OTP_RESET_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
 
-const checkResetOtp = async (sanitizedEmail, otp, storeId = "handloomer") => {
+const checkResetOtp = async (sanitizedEmail, otp, storeId) => {
     const now = new Date();
     // Atomically increment attempts on an unexpired, purpose-bound record for this store
     const record = await OTP.findOneAndUpdate(
@@ -67,22 +69,11 @@ const isRequestSecure = (req) => {
     );
 };
 
-// Extract the auth token from the Authorization header or the auth_token
-// cookie (same precedence as the auth middlewares).
-const readToken = (req) => {
-    const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith("Bearer ")) return authHeader.split(" ")[1];
-    const cookie = req.headers.cookie;
-    if (cookie) {
-        const match = cookie.split(";").map(c => c.trim()).find(c => c.startsWith("auth_token="));
-        if (match) return decodeURIComponent(match.split("=").slice(1).join("="));
-    }
-    return null;
-};
+import { customerToken } from "../middlewares/authMiddleware.js";
 
 const registerUser = asyncHandler(async (req, res) => {
     const { name, email, phone, password } = req.body;
-    const storeId = req.store?.id || "handloomer";
+    const storeId = requestStoreId(req);
 
     if (!email) {
         return res.status(400).json({ message: "Email is required" });
@@ -118,7 +109,7 @@ const registerUser = asyncHandler(async (req, res) => {
 
     // Set secure, HttpOnly cookie for XSS protection
     const secure = isRequestSecure(req);
-    res.cookie("auth_token", token, {
+    res.cookie(customerCookieName(req), token, {
         httpOnly: true,
         secure,
         sameSite: secure ? "none" : "lax",
@@ -131,13 +122,12 @@ const registerUser = asyncHandler(async (req, res) => {
         email: user.email,
         phone: user.phone,
         storeId: user.storeId,
-        token,
     });
 });
 
 const loginUser = asyncHandler(async (req, res) => {
     const { email, password } = req.body;
-    const storeId = req.store?.id || "handloomer";
+    const storeId = requestStoreId(req);
 
     // Type guards: also blocks NoSQL-operator payloads ({"$ne": ...} has no .trim)
     if (!email || typeof email !== "string") {
@@ -147,14 +137,7 @@ const loginUser = asyncHandler(async (req, res) => {
     const sanitizedEmail = email.trim().toLowerCase();
 
     // Find the user within the active store context.
-    // If not found in this store, allow centralized admin accounts to authenticate.
-    let user = await User.findOne({ storeId, email: sanitizedEmail }).select("+password -__v");
-    if (!user) {
-        const adminUser = await User.findOne({ email: sanitizedEmail, role: "admin" }).select("+password -__v");
-        if (adminUser) {
-            user = adminUser;
-        }
-    }
+    const user = await User.findOne({ role: "user", storeId, email: sanitizedEmail }).select("email role storeId name phone sessionVersion +password");
 
     if (!user) {
         // Generic message: must be identical to the wrong-password case below,
@@ -166,17 +149,16 @@ const loginUser = asyncHandler(async (req, res) => {
         return res.status(400).json({ message: "Invalid email or password" });
     }
 
-    const matchPassword = await bcrypt.compare(password, user.password);
+    const matchPassword = await checkPassword(password, user.password);
     if (!matchPassword) {
         return res.status(400).json({ message: "Invalid email or password" });
     }
 
-    const tokenStoreId = user.role === "admin" ? storeId : (user.storeId || storeId);
-    const token = generateToken(user._id, tokenStoreId);
+    const token = generateToken(user._id, storeId, user.sessionVersion);
 
     // Set secure, HttpOnly cookie for XSS protection
     const secure = isRequestSecure(req);
-    res.cookie("auth_token", token, {
+    res.cookie(customerCookieName(req), token, {
         httpOnly: true,
         secure,
         sameSite: secure ? "none" : "lax",
@@ -192,32 +174,25 @@ const loginUser = asyncHandler(async (req, res) => {
             role: user.role,
             storeId: user.storeId || storeId,
         },
-        token,
         message: "Login successful",
     });
 });
 
 const forgotPassword = asyncHandler(async (req, res) => {
     const { email } = req.body;
-    const storeId = req.store?.id || "handloomer";
+    const storeId = requestStoreId(req);
 
     if (!email || typeof email !== "string") {
         return res.status(400).json({ message: "Email is required" });
     }
 
     const sanitizedEmail = email.trim().toLowerCase();
-    let user = await User.findOne({
+    const user = await User.findOne({
+        role: "user",
         storeId,
         email: { $regex: new RegExp(`^${sanitizedEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
     });
 
-    if (!user) {
-        const adminUser = await User.findOne({
-            email: { $regex: new RegExp(`^${sanitizedEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "i") },
-            role: "admin",
-        });
-        if (adminUser) user = adminUser;
-    }
 
     if (!user) {
         return res.status(404).json({
@@ -260,7 +235,7 @@ const forgotPassword = asyncHandler(async (req, res) => {
 
 const verifyOtp = asyncHandler(async (req, res) => {
     const { email, otp } = req.body;
-    const storeId = req.store?.id || "handloomer";
+    const storeId = requestStoreId(req);
 
     if (!email || !otp) {
         return res.status(400).json({ message: "Email and OTP are required" });
@@ -298,7 +273,7 @@ const verifyOtp = asyncHandler(async (req, res) => {
 
 const resetPassword = asyncHandler(async (req, res) => {
     const { email, otp, newPassword } = req.body;
-    const storeId = req.store?.id || "handloomer";
+    const storeId = requestStoreId(req);
 
     if (!email || !otp || !newPassword) {
         return res.status(400).json({ message: "Email, OTP, and new password are required" });
@@ -317,28 +292,23 @@ const resetPassword = asyncHandler(async (req, res) => {
     const now = new Date();
     const hashed = hashOtp(otp);
 
-    // Atomically find and consume the verified unexpired OTP single-use for this store
-    const consumed = await OTP.findOneAndDelete({
-        storeId,
-        email: sanitizedEmail,
-        purpose: "password_reset",
-        expiresAt: { $gt: now },
-        $or: [
-            { otp: hashed },
-            { verified: true }
-        ],
-    });
+    // Linen submits a code directly. Handloomer verifies first. Both must
+    // present the exact, unexpired code again when committing the password.
+    const filter = { storeId, email: sanitizedEmail, purpose: "password_reset", expiresAt: { $gt: now } };
+    let consumed = await OTP.findOneAndDelete({ ...filter, verified: true, otp: hashed });
+    if (!consumed) {
+        const check = await checkResetOtp(sanitizedEmail, otp, storeId);
+        if (check.ok) consumed = await OTP.findOneAndDelete({
+            ...filter, expiresAt: { $gt: new Date() }, _id: check.record._id, otp: hashed,
+        });
+    }
 
     if (!consumed) {
         return res.status(400).json({ message: "Invalid or expired OTP" });
     }
 
     // password field is select:false now, so request it explicitly
-    let user = await User.findOne({ storeId, email: sanitizedEmail }).select("+password");
-    if (!user) {
-        const adminUser = await User.findOne({ email: sanitizedEmail, role: "admin" }).select("+password");
-        if (adminUser) user = adminUser;
-    }
+    const user = await User.findOne({ role: "user", storeId, email: sanitizedEmail }).select("+password");
 
     if (!user) {
         return res.status(404).json({ message: "User not found" });
@@ -347,7 +317,8 @@ const resetPassword = asyncHandler(async (req, res) => {
     const hashedPassword = await bcrypt.hash(newPassword, 10);
     user.password = hashedPassword;
     // Invalidate every session issued before this moment (all devices).
-    user.passwordChangedAt = new Date(Date.now() - 1000);
+    user.passwordChangedAt = new Date();
+    user.$inc("sessionVersion", 1);
     await user.save();
 
     // Delete any remaining OTPs for this email and purpose so codes cannot be replayed.
@@ -357,32 +328,24 @@ const resetPassword = asyncHandler(async (req, res) => {
 });
 
 const logoutUser = asyncHandler(async (req, res) => {
-    // Revoke the current token server-side so clearing the cookie truly kills
-    // the session instead of leaving a live 7-day JWT that could be replayed.
+    const token = customerToken(req);
+    let decoded;
     try {
-        const token = readToken(req);
-        if (token) {
-            const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
-            if (decoded.jti) {
-                const user = await User.findById(decoded.id).select("+revokedTokens");
-                if (user) {
-                    const expiresAt = new Date((decoded.exp || Math.floor(Date.now() / 1000) + 7 * 24 * 3600) * 1000);
-                    // Drop already-expired entries, add this one, and bound the array.
-                    const next = (user.revokedTokens || [])
-                        .filter(t => t.expiresAt && t.expiresAt.getTime() > Date.now())
-                        .map(t => ({ jti: t.jti, expiresAt: t.expiresAt }))
-                        .concat([{ jti: decoded.jti, expiresAt }]);
-                    user.revokedTokens = next.length > 50 ? next.slice(-50) : next;
-                    await user.save();
-                }
-            }
-        }
-    } catch (err) {
-        // Invalid/expired token — nothing to revoke; still clear the cookie below.
+        decoded = token && jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
+    } catch { /* Invalid or expired credentials can just be cleared. */ }
+    if (decoded?.jti && decoded.storeId === requestStoreId(req)) {
+        const expiresAt = new Date(decoded.exp * 1000);
+        await User.updateOne(
+            { _id: decoded.id, role: "user", storeId: decoded.storeId },
+            { $addToSet: { revokedTokens: { jti: decoded.jti, expiresAt } } }
+        );
+        await User.updateOne(
+            { _id: decoded.id, role: "user", storeId: decoded.storeId },
+            { $pull: { revokedTokens: { expiresAt: { $lte: new Date() } } } }
+        );
     }
-
     const secure = isRequestSecure(req);
-    res.cookie("auth_token", "", {
+    res.cookie(customerCookieName(req), "", {
         httpOnly: true,
         secure,
         sameSite: secure ? "none" : "lax",
@@ -433,7 +396,7 @@ const updateProfile = asyncHandler(async (req, res) => {
 
 // GET /api/user/profile — Fetch current authenticated user's profile and saved addresses
 const getProfile = asyncHandler(async (req, res) => {
-    const user = await User.findById(req.user._id).select("-password -revokedTokens");
+    const user = req.authProfile ?? await User.findById(req.user._id).select("-password -revokedTokens");
     if (!user) {
         return res.status(404).json({ message: "User not found" });
     }

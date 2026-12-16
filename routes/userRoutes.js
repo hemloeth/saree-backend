@@ -1,7 +1,7 @@
 import userController from "../controllers/userController.js";
 import express from "express";
 import { authLimiter } from "../middlewares/rateLimiter.js";
-import { protect } from "../middlewares/authMiddleware.js";
+import { protect, protectProfile } from "../middlewares/authMiddleware.js";
 import validate from "../middlewares/validate.js";
 import {
     registerSchema,
@@ -17,7 +17,7 @@ const router = express.Router();
 router.post("/register", authLimiter, validate(registerSchema), userController.registerUser);
 router.post("/login", authLimiter, validate(loginSchema), userController.loginUser);
 router.post("/logout", userController.logoutUser);
-router.get("/profile", protect, userController.getProfile);
+router.get("/profile", protectProfile, userController.getProfile);
 router.put("/profile", protect, validate(updateProfileSchema), userController.updateProfile);
 router.post("/address", protect, userController.addAddress);
 router.put("/address/:id", protect, userController.updateAddress);

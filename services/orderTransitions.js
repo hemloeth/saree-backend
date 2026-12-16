@@ -177,33 +177,7 @@ export async function executeOrderTransition(
                 throw new AppError("Failed to restore inventory for physical return. Return transition aborted.", 500);
             }
 
-            const updated = await Order.findOneAndUpdate(
-                { _id: order._id, status: fromStatus },
-                {
-                    $set: {
-                        status: "returned",
-                        "returnInfo.status": "confirmed",
-                        "returnInfo.confirmedAt": new Date(),
-                        "returnInfo.stockRestored": true,
-                        "reservation.state": "return_restored",
-                        resourcesReleased: true,
-                    },
-                    $push: {
-                        timeline: {
-                            status: "Returned",
-                            description: desc,
-                            date: new Date(),
-                        },
-                    },
-                },
-                { returnDocument: 'after', session }
-            );
-
-            if (!updated) {
-                throw new AppError("Order status was modified concurrently by another process. Please refresh and try again.", 409);
-            }
-
-            return { order: updated, changed: true };
+            return { order: await Order.findById(order._id).session(session), changed: !returnRes.alreadyConfirmed };
         }
 
         // Conditional atomic update: requires current status to still match fromStatus

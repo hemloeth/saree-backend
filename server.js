@@ -35,63 +35,15 @@ app.use(helmet());
 
 app.use(compression());
 
-const allowedOrigins = [
-    "http://localhost:3000",
-    "http://localhost:3001",
-    "https://linen-saree.vercel.app",
-    "https://handloomer.com",
-    "https://www.handloomer.com",
-    "https://linensaree.in",
-    "https://www.linensaree.in",
-    "https://sareeghar.com",
-    "https://www.sareeghar.com",
-    ...getAllAllowedOrigins(),
-];
+const allowedOrigins = new Set(getAllAllowedOrigins());
 
 // CORS Configuration
 app.use(
     cors({
-        origin: (origin, callback) => {
-            console.log("Incoming Origin:", origin);
-
-            // Allow requests with no origin
-            // (Postman, curl, server-to-server requests)
-            if (!origin) {
-                return callback(null, true);
-            }
-
-            // Allow localhost and local network during development ONLY.
-            // In production these wildcards are a credential-theft surface.
-            if (!isProduction) {
-                if (
-                    origin.startsWith("http://localhost:") ||
-                    origin.startsWith("http://127.0.0.1:") ||
-                    origin.startsWith("http://192.168.") ||
-                    origin.startsWith("http://10.") ||
-                    origin.startsWith("http://172.")
-                ) {
-                    return callback(null, true);
-                }
-            }
-
-            // Allow configured origins
-            if (allowedOrigins.includes(origin)) {
-                return callback(null, true);
-            }
-
-            // Allow Vercel preview deployments during development only
-            if (!isProduction && origin.endsWith(".vercel.app")) {
-                return callback(null, true);
-            }
-
-            console.log("Blocked Origin:", origin);
-
-            return callback(
-                new Error(`Not allowed by CORS: ${origin}`)
-            );
-        },
+        origin: (origin, callback) => callback(null, !origin || allowedOrigins.has(origin)),
 
         credentials: true,
+        exposedHeaders: ["X-Store-Id"],
 
         methods: [
             "GET",
@@ -107,23 +59,28 @@ app.use(
             "Authorization",
             "X-Requested-With",
             "X-Store-Id",
+            "X-Customer-Id",
         ],
     })
 );
 
 // Keep the exact unparsed bytes on req.rawBody — required by the Razorpay
 // webhook to verify its signature against the true payload.
-app.use(express.json({
+app.post("/api/order/webhook", express.json({
     limit: "50mb",
     verify: (req, _res, buf) => { req.rawBody = buf; },
 }));
+app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 app.use(cookieParser());
 
-app.use((req, res, next) => {
-    console.log(`${req.method} ${req.url}`);
-    next();
-});
+// Synchronous console writes can stall the event loop during bursts.
+if (process.env.LOG_HTTP_REQUESTS === "true") {
+    app.use((req, res, next) => {
+        console.log(`${req.method} ${req.path}`);
+        next();
+    });
+}
 
 // Apply global rate limiter
 app.use("/api", globalLimiter);
@@ -181,9 +138,11 @@ app.use("/api", (req, res, next) => {
     next();
 });
 
-// Store resolution middleware: resolves store context via X-Store-Id or Host/Origin
-// Defaults to 'handloomer' for backwards compatibility
 app.use("/api", storeMiddleware);
+app.get("/api/store-config", (req, res) => {
+    const { id, name, frontendUrl, orderPrefix, invoicePrefix } = req.store;
+    res.json({ id, name, frontendUrl, orderPrefix, invoicePrefix });
+});
 
 // Routes
 app.use("/api", indexRoutes);
@@ -224,7 +183,9 @@ const startServer = async () => {
             }
         }
 
-        app.listen(PORT, () => {
+        // Absorb short connection bursts while the event loop is busy.
+        // The operating system may impose a smaller accept queue.
+        app.listen(PORT, 2048, () => {
             console.log(`Server is running on port ${PORT}`);
             // Do NOT start mutation workers against an unready database!
             if (readiness.isReady && process.env.ENABLE_SWEEPER !== "false") {

@@ -97,7 +97,8 @@ async function executeCartSettlementInSession(orderId, session) {
 
     // 5. Authenticated user: atomically mutate user cart & set cartSettled in same transaction
     const user = await User.findById(currentOrder.user).session(session);
-    if (user && Array.isArray(user.cart)) {
+    if (!user || !currentOrder.storeId || user.storeId !== currentOrder.storeId || user.role !== "user") throw new Error("Order cart owner mismatch");
+    if (Array.isArray(user.cart)) {
         user.cart = calculateRemainingCart(user.cart, currentOrder.items || []);
         await user.save({ session });
     }
@@ -139,7 +140,8 @@ async function executeCartSettlementStandalone(orderId) {
     }
 
     const user = await User.findById(currentOrder.user);
-    if (user && Array.isArray(user.cart)) {
+    if (!user || !currentOrder.storeId || user.storeId !== currentOrder.storeId || user.role !== "user") throw new Error("Order cart owner mismatch");
+    if (Array.isArray(user.cart)) {
         user.cart = calculateRemainingCart(user.cart, currentOrder.items || []);
         // Save user first — if this throws, cartSettled is NEVER committed!
         await user.save();
@@ -222,15 +224,7 @@ export async function applyCodCartAndAddress(order, shippingAddress, { session =
     const userQuery = User.findById(order.user);
     if (session) userQuery.session(session);
     const user = await userQuery;
-
-    if (!user) {
-        await Order.updateOne(
-            { _id: order._id, cartSettled: { $ne: true } },
-            { $set: { cartSettled: true, cartSettledAt: new Date() } },
-            { session: session || null }
-        ).catch(() => {});
-        return { success: true, settled: true, guest: false, userSettled: false, reason: "user_not_found" };
-    }
+    if (!user || !order.storeId || user.storeId !== order.storeId || user.role !== "user") throw new Error("Order cart owner mismatch");
 
     user.cart = calculateRemainingCart(user.cart, order.items || []);
 
