@@ -8,12 +8,12 @@ import OTP from "../models/otpModel.js";
 import Review from "../models/reviewModal.js";
 const resolve = headers => resolveStore({headers})?.id;
 test("headers, origin and referer must agree", () => {
-  assert.equal(resolve({"x-store-id":" LINEN ",origin:"https://linensaree.in",referer:"https://www.linensaree.in/cart"}),"linen");
+  assert.equal(resolve({"x-store-id":" LINEN ",origin:"https://linensaree.com",referer:"https://www.linensaree.com/cart"}),"linen");
   assert.equal(resolve({referer:"https://www.handloomer.com/account"}),"handloomer");
   for(const headers of [{},{"x-store-id":""},{"x-store-id":"constructor"},{"x-store-id":"linen,handloomer"},
     {origin:"null"},{origin:"https://unknown.invalid","x-store-id":"linen"},
-    {origin:"https://linensaree.in",referer:"https://handloomer.com"},
-    {"x-store-id":"handloomer",origin:"https://linensaree.in"}]) assert.equal(resolve(headers),undefined);
+    {origin:"https://linensaree.com",referer:"https://handloomer.com"},
+    {"x-store-id":"handloomer",origin:"https://linensaree.com"}]) assert.equal(resolve(headers),undefined);
 });
 test("shared backend must never select a storefront",()=>{
   for(const origin of ["https://sareeghar.com","https://www.sareeghar.com"]){

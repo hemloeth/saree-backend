@@ -102,7 +102,7 @@ test("2. Hardened Store Resolution: Validates origins, rejects invalid store IDs
     assert.equal(getJson().code, "INVALID_STORE_ID");
 
     // 2d. Valid origin matching
-    const { req: origReq, res: origRes } = createMockReqRes({ headers: { origin: "https://linensaree.in" } });
+    const { req: origReq, res: origRes } = createMockReqRes({ headers: { origin: "https://linensaree.com" } });
     storeMiddleware(origReq, origRes, () => {});
     assert.equal(origReq.store.id, "linen");
 
