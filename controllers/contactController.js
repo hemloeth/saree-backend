@@ -1,3 +1,4 @@
+import { queueContactDelivery } from "../services/contactDelivery.js";
 import { ExpiringMap } from "../utils/expiringMap.js";
 import { getStore, requestStoreId } from "../config/stores.js";
 import { reportingScope } from "../services/adminReporting.js";
@@ -83,9 +84,11 @@ const submitContactMessage = asyncHandler(async (req, res) => {
         message: cleanMessage,
         ip,
         status: "new",
+        supportDueAt: new Date(),
     });
 
-    // Asynchronously send acknowledgment/notification if SMTP is configured
+    void queueContactDelivery(contact._id);
+    // Customer acknowledgement is independent of the support notification.
     if (process.env.EMAIL_USER && process.env.EMAIL_PASS) {
         try {
             const { getTransporter } = await import("../services/emailService.js");
@@ -96,9 +99,9 @@ const submitContactMessage = asyncHandler(async (req, res) => {
                 to: cleanEmail,
                 subject: "We received your message — " + store.name,
                 text: `Dear ${name.trim()},\n\nThank you for reaching out to ${store.name}. We have received your inquiry and our artisan support team will get back to you shortly.\n\nWarm regards,\n${store.name} Team`,
-            }).catch((err) => console.warn("[Email] Contact acknowledgment error:", err.message));
+            }).catch((err) => console.warn("[Email] Contact acknowledgment error:", err.code));
         } catch (e) {
-            console.warn("Could not send contact acknowledgment email:", e.message);
+            console.warn("Could not send contact acknowledgment email:", e.code);
         }
     }
 

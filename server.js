@@ -1,3 +1,4 @@
+import { startContactDelivery } from "./services/contactDelivery.js";
 import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
@@ -187,6 +188,7 @@ const startServer = async () => {
         // The operating system may impose a smaller accept queue.
         app.listen(PORT, 2048, () => {
             console.log(`Server is running on port ${PORT}`);
+            if (readiness.isReady) startContactDelivery();
             // Do NOT start mutation workers against an unready database!
             if (readiness.isReady && process.env.ENABLE_SWEEPER !== "false") {
                 startReservationSweeper();

@@ -31,6 +31,10 @@ const contactSchema = new mongoose.Schema(
             minlength: [5, "Message must be at least 5 characters"],
             maxlength: [2000, "Message cannot exceed 2000 characters"],
         },
+        supportDueAt: { type: Date, index: true, sparse: true },
+        supportAttempts: Number,
+        supportSentAt: Date,
+        supportFailedAt: Date,
         status: {
             type: String,
             enum: ["new", "in_progress", "resolved", "archived"],
